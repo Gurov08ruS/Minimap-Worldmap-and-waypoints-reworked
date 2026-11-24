@@ -1,5 +1,205 @@
 # Validation
 
+## 0.7.18 — local save terrain and Nightly f1bb66f
+
+Linux, signed Horizon Nightly `f1bb66f353cf67f2aa4665293fc75c8d91186fc7`
+(2026-11-22 21:01 UTC), Rust 1.99.1 and launcher 0.2.103. Formatting,
+Clippy with warnings denied, workspace tests, SDK template and installer
+checks, native `check` and `test`, and the stage audit passed. The workspace
+passed 143 runtime tests and one audit test. The signed SDK crate passed
+146 tests. Build `native-f1bb66f-260e9bf46cba` matches the delivered archive
+and all 12 planned injections. The pinned source hashes match and the
+original Horizon checkout was unchanged.
+
+The cache regression test covers converting only equivalent local chunk records,
+retaining unmatched and missing-source records and LOD coverage, and reopening
+the map with a read-only source. The minimap rotation test waits for the
+derived tiles to finish before checking reuse of the uploaded terrain.
+
+The isolated launcher had no signed-in account. Opening a real local world,
+observing cache reclamation there, and checking offline preview and sharing
+in the game UI remain unverified. macOS and Windows were not run.
+
+Archive `target/minimap_worldmap_waypoints_reworked-0.7.18.hmod`, 435,853 bytes.
+SHA-256 `a1ffd0acac9b4a49218c06900dd29dd44ea5b95fa9be7e9c6b35ce54ec9f8603`.
+
+## 0.7.17 — sharing coordinates and waypoints in chat
+
+Linux, signed Horizon Nightly `2b77287de099c9316278ba7ac4d83590fdb7ef30`,
+Rust 1.99.1 and launcher 0.2.102. Formatting, Clippy with warnings denied,
+workspace tests, SDK template validation, native `check` and `test`, and
+the stage audit passed. Build `native-2b77287-f45221e303fc` compiled the
+delivered archive. All 12 existing injections match the AST plan, the
+pinned source hashes match, and the Horizon checkout was unchanged.
+
+The workspace passed 142 runtime tests and one audit test. The signed SDK
+crate passed 145 tests. The new tests cover the wire format in public and
+private chat decoration, escaped and Unicode names, invalid coordinates and
+recipient validation. The isolated launcher reported no licensed account.
+Sending, receiving and importing between two logged-in clients and the local
+chat-editor fallback were not exercised in game. macOS and Windows were not run.
+
+Archive `target/minimap_worldmap_waypoints_reworked-0.7.17.hmod`, 431,696 bytes.
+SHA-256 `a108573de53a33ad74591738b1ba7cb803ced01d941e727bcb778b5ce2751f84`.
+
+## 0.7.16 — cache manager and offline preview through the SDK
+
+Linux, signed SDK `2b77287de099c9316278ba7ac4d83590fdb7ef30`, Rust 1.99.1
+and launcher 0.2.102. Formatting, Clippy with warnings denied, standalone
+tests, template and locale label checks, native `check` and `test`, and the
+stage audit passed. Build `native-2b77287-81c4749addf1` matches the delivered
+archive and all 12 remaining injections. The audit confirmed the pinned
+source hashes and the unchanged Horizon checkout.
+
+The workspace passed 140 runtime tests and one audit test. The SDK suite
+passed 143 tests, with three benchmarks ignored by default. The isolated
+launcher reported zero accounts and no Minecraft ownership. Choosing the
+manager from mod Options, selecting and scrolling through the catalog,
+opening an offline preview, deletion confirmation and Back navigation with
+mouse and controller remain unverified in game. Windows and macOS execution
+remain unverified.
+
+Archive `target/minimap_worldmap_waypoints_reworked-0.7.16.hmod`, 425,585 bytes.
+SHA-256 `1863d7b971050bb7bf878d1c313abe75fae8670afd8e4681c2e8311b535f575d`.
+
+## 0.7.15 — public HUD, waypoint screens and map input
+
+Linux, signed SDK `2b77287de099c9316278ba7ac4d83590fdb7ef30`, Rust 1.99.1
+and launcher 0.2.102. Formatting, workspace Clippy with warnings denied, the
+standalone tests, deterministic packaging and template validation passed.
+Native `check` and `test` passed. Build `native-2b77287-0fcd8be79469`
+compiled the source from the delivered archive. The stage audit matched all
+12 remaining injections and found only the planned AST changes. It also
+verified the pinned source hashes and the unchanged Horizon checkout.
+
+The workspace passed 140 runtime tests and one audit test. The signed-SDK
+crate passed 143 tests. Three benchmarks are ignored by default. The isolated
+launcher reported zero accounts and no Minecraft ownership. Live waypoint
+projection and HUD layering, title/waypoint form rendering, name entry, map
+dragging and zoom, and controller navigation remain unverified in game.
+Windows and macOS execution remain unverified.
+
+Archive `target/minimap_worldmap_waypoints_reworked-0.7.15.hmod`, 425,369 bytes.
+SHA-256 `5bcc4c00bdf572a4bbaf22327865eadf1025fbdc0e6b674a112aa2a8a4057878`.
+
+## 0.7.14 — Nightly 2026-11-22 and marker selection
+
+Linux, signed SDK `2b77287de099c9316278ba7ac4d83590fdb7ef30`, Rust 1.99.1
+and launcher 0.2.102. Formatting, Clippy with warnings denied, deterministic
+packaging, native `check` and `test`, and the stage audit passed. Build
+`native-2b77287-577dc389574b` matched the source package and all 17 planned
+injections. The pinned source hashes and the original checkout passed the audit.
+
+The workspace passed 140 runtime tests and one audit test. The SDK suite
+passed 143 tests. Three benchmarks are ignored by default. The marker
+regression covers variant selection, persistence through the SDK preference
+update and returning to the classic pointer. The LOD adapter compiles against
+the new compact column layout. The isolated launcher had no licensed sign-in,
+so in-game marker and LOD rendering remain unverified.
+
+Archive `target/minimap_worldmap_waypoints_reworked-0.7.14.hmod`, 425,134 bytes.
+SHA-256 `1bee8160af5f28532db0c1f09c1e007b0e0e316dc9049fcaf24e7afa0862c2c7`.
+
+## 0.7.13 — map icons, minimap frame and cursor highlight
+
+Linux, signed SDK `0a875da`, Rust 1.99.1 and launcher 0.2.88.
+Workspace and injected-source formatting, Clippy with warnings denied,
+package validation, native `check` and `test`, and the stage audit passed.
+Build `native-0a875da-8b143a1aef7a` matched the packaged source and all 17
+planned injections. The workspace passed 139 runtime tests and one audit
+test. The SDK suite passed 142 tests. Three benchmarks remain ignored.
+
+Tests cover marker rotation, resource-derived round frame colors, settings
+round trips and reset, and kelp/seagrass tint fading with depth while preserving
+the seabed height. The atlas entries resolve to files in the prepared Nightly
+resources. The isolated launcher had no licensed sign-in. Visual checks of
+the HUD, cursor highlight and switching between resource packs remain pending.
+
+Archive `target/minimap_worldmap_waypoints_reworked-0.7.13.hmod`, 423,908 bytes.
+SHA-256 `b25f93b1e6c3af14ad16a1114e639b7bc7d0c13a9c0498a916c2d7f34b09b865`.
+
+## 0.7.13 — cache and world-entry fixes
+
+Linux, signed SDK `0a875da`, Rust 1.99.1 and launcher 0.2.88.
+Formatting, workspace Clippy with warnings denied, packaging, native
+`check` and `test`, and the stage audit passed. Native build
+`native-0a875da-a451b8c3789b` matches the staged payload and all 17 planned
+injections. The workspace passed 138 runtime tests, plus the audit test.
+The SDK crate passed 139 tests. Three benchmarks are ignored by default.
+
+Regression tests cover a raw LOD arrival after detailed image eviction,
+reuse of the derived key across LOD palette revisions, and space for an
+ordinary snapshot during LOD congestion. A persisted snapshot missing biome
+metadata retains the known biome without rewriting identical data.
+
+The 4096-chunk persistent-cache benchmark with a warm OS file cache measured
+5.205 ms for a first preview, 217.706 ms for the initial backfill and 7.581 ms
+for reopening ready imagery. The isolated launcher had no licensed sign-in.
+In-game entry latency, FPS and the flight/unload scenario remain unverified.
+
+Archive `target/minimap_worldmap_waypoints_reworked-0.7.13.hmod`, 413,899 bytes.
+SHA-256 `09dba60e7ef01ba75da81495ef8786ebbdbb05dc9db244cb01be8f92d7bca3ee`.
+
+## 0.7.13 — live surface tints and vanilla buttons
+
+Linux, signed SDK `0a875da`, Rust 1.99.1 and launcher 0.2.88.
+Native build `native-0a875da-73a118064c65` passed the source and AST audit
+for all 17 injections. Formatting, Clippy with warnings denied, template
+checks and stage audit passed. The workspace runtime suite passed 135 tests
+and the SDK crate passed 136. Three performance tests in each suite are
+ignored by default.
+
+Tests cover positional tint taking precedence over the biome fallback and
+flat terrain retaining its input RGB with cross-chunk shadows. The vanilla
+button drawing path compiled against the pinned client. Live GUI and visual
+comparison with resource packs were not run.
+
+Archive: `target/minimap_worldmap_waypoints_reworked-0.7.13.hmod`,
+411,834 bytes, SHA-256 `c70506b89f3f6df8dbdfb81c2103b2d05227be0ebe1d43aa637066f285ba285e`.
+
+## 0.7.12 — resource-pack terrain colours
+
+Linux, signed SDK `0a875da`, Rust 1.99.1 and launcher 0.2.88.
+Native build `native-0a875da-f6d38e8a879e` passed the source and AST audit for
+all 17 injections. Formatting, Clippy with warnings denied for the workspace
+and SDK crate, template checks and stage audit passed.
+
+The workspace runtime suite passed 135 tests. The SDK crate passed 136 tests,
+including a PNG fixture for transparent texels and texture tinting. The
+runtime regression verifies that a palette refresh can change observed LOD
+colours while retaining unseen cells. Three performance tests in each suite
+are ignored by default. Live comparison with resource packs was not run.
+
+Archive: `target/minimap_worldmap_waypoints_reworked-0.7.12.hmod`,
+410,436 bytes, SHA-256 `98df258f9788be91eeb76de8ee3d2bc27286866d80b7b9e200afad6301c442bf`.
+
+## 0.7.11 — public SDK services
+
+Linux native build `native-0a875da-128ff8ec57ce` passed the source and AST audit
+for all 17 injections. Formatting, Clippy with warnings denied, template
+checks and stage audit passed. Both runtime suites passed 134 tests, with
+three performance cases ignored. New tests cover persisted setting deltas,
+full reset writes and compatibility with existing save and server keys.
+Live GUI was not run.
+
+Archive: `target/minimap_worldmap_waypoints_reworked-0.7.11.hmod`,
+407,667 bytes, SHA-256 `daa3b2f2ece06f9e7a8d60dc085e87c07804c7967eb68937b48cee72b694b955`.
+
+## 0.7.10 — offline map inspection
+
+Linux, signed SDK `0a875da`, Rust 1.99.1 and launcher 0.2.88.
+Native build `native-0a875da-48f8f2a9de74` passed the audit for all 17 injections.
+Formatting, Clippy with warnings denied, package checks and stage audit
+passed. Both runtime suites passed 132 tests, with three performance cases
+ignored by default.
+
+A saved-cache fixture checks LOD classification, detailed void taking
+priority over LOD, absent data in another layer, and chunk/region coordinates
+at negative world positions. Live GUI was not run.
+
+Archive: `target/minimap_worldmap_waypoints_reworked-0.7.10.hmod`,
+404,788 bytes, SHA-256 `d8b651821b683f078204bb7ec99ead78db93a5b00702874eeecbf13a1ccc2ebb`.
+
 ## 0.7.9 — progressive map loading and colour icons
 
 Linux, signed SDK `0a875da`, Rust 1.99.1 and launcher 0.2.88.

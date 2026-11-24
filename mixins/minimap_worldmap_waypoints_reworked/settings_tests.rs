@@ -38,6 +38,34 @@ macro_rules! define_tests {
             }
 
             #[test]
+            fn public_sdk_preference_writes_keep_unrelated_values_and_persist_reset() {
+                let defaults = Settings::default();
+                let mut changed = defaults;
+                changed.world_dimension = Dimension::Nether;
+                changed.cache_ram_mib = 192;
+                let writes = sdk_preference_updates(defaults, changed, false);
+                assert_eq!(writes, vec![
+                    ("world_dimension", changed.option_index(8).unwrap().to_string()),
+                    ("cache_ram_mib", "192".into()),
+                ]);
+                assert!(sdk_preference_updates(changed, changed, false).is_empty());
+                let reset = sdk_preference_updates(defaults, defaults, true);
+                assert_eq!(reset.len(), SDK_SETTING_ROWS.len() + 1);
+                assert!(reset.contains(&("cache_ram_mib", defaults.cache_ram_mib.to_string())));
+                assert!(reset.contains(&("world_dimension", defaults.option_index(8).unwrap().to_string())));
+                assert!(!reset.iter().any(|(key, _)| matches!(*key, "cache_manager" | "reset")));
+            }
+
+            #[test]
+            fn public_sdk_world_keys_open_existing_caches_without_using_friend_labels() {
+                assert_eq!(sdk_world_key(Some("Новый мир"), Some("local")).as_deref(), Some("save:Новый мир"));
+                assert_eq!(sdk_world_key(None, Some("example.org:25565")).as_deref(), Some("server:example.org:25565"));
+                for address in [None, Some(""), Some("local"), Some("Friend's world"), Some("Friend's world (name-****)")] {
+                    assert_eq!(sdk_world_key(None, address), None);
+                }
+            }
+
+            #[test]
             fn cache_scrollbar_drag_keeps_grab_point_and_reaches_both_ends() {
                 let bar = ListScrollbar::new(42., 238., 5, 100, 37);
                 for grab in [0., 3., bar.thumb_height - 1.] {
@@ -134,8 +162,38 @@ macro_rules! define_tests {
                         let before=selected;assert!(!selected.select_option(button,options.len()));assert_eq!(selected,before);
                     }
                 }
-                for action in [6,18,19,21,usize::MAX] {assert!(Settings::options(action).is_empty());assert_eq!(Settings::default().option_index(action),None);}
+                for action in [6,18,19,24,usize::MAX] {assert!(Settings::options(action).is_empty());assert_eq!(Settings::default().option_index(action),None);}
             }
+            #[test]
+            fn changing_marker_variants_activates_the_shape_and_preserves_saved_choices() {
+                use minimap::{ArrowStyle, PlayerMarkerKind, SpearStyle};
+                let directory = scratch();
+                let controller = Controller::open(directory.clone());
+                assert!(controller.set_option(23, 5));
+                assert_eq!(controller.settings().player_marker, PlayerMarkerKind::Classic);
+
+                assert!(controller.change_option(22, 1));
+                assert_eq!(controller.settings().player_arrow, ArrowStyle::Spectral);
+                assert_eq!(controller.settings().player_marker, PlayerMarkerKind::Arrow);
+
+                assert!(controller.change_option(23, 5));
+                let after = controller.settings();
+                assert_eq!(after.player_spear, SpearStyle::Diamond);
+                assert_eq!(after.player_arrow, ArrowStyle::Spectral);
+                assert_eq!(after.player_marker, PlayerMarkerKind::Spear);
+                let mut menu_values = after;
+                assert!(menu_values.select_option(21, 1));
+                assert_eq!(sdk_preference_updates(menu_values, after, false), vec![("player_marker", "2".into())]);
+
+                assert!(controller.change_option(21, 0));
+                assert!(!controller.change_option(23, 99));
+                controller.shutdown();
+                let saved = read_settings(&directory.join(SETTINGS_FILE)).unwrap();
+                assert_eq!(saved.player_marker, PlayerMarkerKind::Classic);
+                assert_eq!(saved.player_spear, SpearStyle::Diamond);
+                fs::remove_dir_all(directory).unwrap();
+            }
+
             #[test]
             fn sdk_choice_during_initial_load_preserves_other_preferences() {
                 let directory=scratch();fs::create_dir_all(&directory).unwrap();

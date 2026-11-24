@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.7.18 — reuse local save terrain
+
+- Target the signed SDK for Horizon Nightly `2026-11-22 · f1bb66f` (21:01 UTC).
+- Read confirmed local chunk records from the world's region files for the live map and offline preview.
+- Replace equivalent cached samples with small references and reclaim unused cache pages on supported Linux filesystems.
+- Keep unmatched terrain and LOD coverage available from the mod cache.
+
+## 0.7.17 — coordinate and waypoint sharing
+
+- Send map coordinates and saved waypoints to public chat or privately through `/msg`.
+- Choose a private recipient from the public SDK's Tab list.
+- Add a received waypoint to the current world by clicking its local chat link.
+
+## 0.7.16 — cache manager through mod settings
+
+- Open the title cache manager from the mod's Options page. Keep the shortcut on the world map.
+- Draw the catalog controls, offline preview overlays and forms with the public SDK.
+- Route mouse clicks in the catalog, offline preview and waypoint editor through the public SDK. Controller events on the title screen use the same handlers.
+
+## 0.7.15 — public HUD and screen input
+
+- Move 3D waypoint drawing to the public HUD layer and rendered camera.
+- Use public screen hooks for key presses, characters, drags and scrolling.
+- Draw the waypoint list, waypoint and coordinate editors, and title cache button through the SDK.
+- Use SDK biome translation and font measurement in map inspection.
+- Remove five native injections. The package still targets signed Nightly `2b77287`.
+
+## 0.7.14 — Nightly 2026-11-22 and player marker selection
+
+- Target the signed SDK for Horizon Nightly `2026-11-22 · 2b77287`.
+- Activate the arrow or spear marker immediately when its variant is changed.
+
+## 0.7.13 — live surface tints
+
+- Read the actual positional tint through `block_tint_color` for visible loaded surface tiles, with bounded queries on the client thread.
+- Remove the relief brightness boost on flat and lit terrain. Rebuild derived map images from retained samples.
+- Draw buttons, dimension tabs, context actions and waypoint toggles with the game's normal, highlighted and disabled button sprites.
+- Use resource-pack textures for dimension and portal icons, player arrows and spears, and the minimap frame.
+- Tint water over kelp and seagrass and highlight the hovered chunk softly on the world map and offline preview.
+
+## 0.7.12 — resource-pack terrain colours
+
+- Use public block sprites and the winning client PNG resource to colour terrain in detailed and distant maps.
+- Multiply the texture's average colour by the model's tint and use Horizon's configured biome blend radius.
+- Load common terrain colours first and refresh the colours of observed LOD cells without dropping unseen cells.
+
+## 0.7.11 — public SDK services
+
+- Read map preferences from public setting events and persist map changes and resets through the SDK.
+- Use public clipboard access during the coordinate-copy click.
+- Use public client session, biome, chunk-load and packet APIs for standard world keys, remote chunk arrivals and death waypoints. Preserve existing friend-world cache keys.
+
+## 0.7.10 — offline map inspection
+
+- Show cursor coordinates, biome and a short LOD indicator together in the cache viewer.
+- Outline the selected chunk and region and add a context action for saved terrain information.
+
 ## 0.7.9 — progressive map loading and colour icons
 
 - Redraw button and context-menu icons in colour.

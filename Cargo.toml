@@ -1,6 +1,6 @@
 [package]
 name = "minimap-worldmap-waypoints-reworked"
-version = "0.7.9"
+version = "0.7.18"
 edition = "2024"
 rust-version = "1.99"
 license = "GPL-3.0-only"
@@ -12,4 +12,5 @@ path = "src/lib.rs"
 
 [workspace]
 members = ["tools/audit"]
+exclude = ["target/native-project"]
 resolver = "2"

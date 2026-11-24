@@ -1,6 +1,79 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Injected into Horizon's CPU LOD module. Read existing immutable samples only.
-use std::{collections::BTreeMap, sync::Arc};
+use horizon_client::lod::{Span, SpanOffsets, Surface, TileColumns, TileSurface, TileWater16};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+};
+
+pub const TILE_CELLS: usize = 16 * 16;
+
+fn tile_len(tile: &TileColumns) -> usize {
+    match &tile.offsets {
+        SpanOffsets::Empty(len) => *len,
+        SpanOffsets::U16(offsets) => offsets.len().saturating_sub(1),
+        SpanOffsets::U32(offsets) => offsets.len().saturating_sub(1),
+    }
+}
+
+fn present(mask: &[u64; 4], cell: usize) -> bool {
+    mask[cell / 64] & (1 << (cell % 64)) != 0
+}
+
+// TileColumns' accessors are private to Horizon's renderer. Read the SDK's
+// exported compact layout in this adapter and keep the shared Arc on the worker.
+pub fn surface(tile: &TileColumns, cell: usize) -> Option<Surface> {
+    if cell >= TILE_CELLS {
+        return None;
+    }
+    match &tile.surface {
+        TileSurface::None => None,
+        TileSurface::I16(s) if present(&s.present, cell) => {
+            let water = match &s.water {
+                TileWater16::Uniform {
+                    present: mask,
+                    heights,
+                    state,
+                } if present(mask, cell) => Some((i32::from(heights[cell]), *state)),
+                TileWater16::Mixed {
+                    present: mask,
+                    heights,
+                    states,
+                } if present(mask, cell) => Some((i32::from(heights[cell]), states[cell])),
+                _ => None,
+            };
+            Some(Surface {
+                height: i32::from(s.heights[cell]),
+                state: s.states[cell],
+                water,
+                biome: s.biomes[cell],
+            })
+        }
+        TileSurface::I32(s) if present(&s.present, cell) => Some(Surface {
+            height: s.heights[cell],
+            state: s.states[cell],
+            water: s
+                .water
+                .as_ref()
+                .filter(|_| present(&s.water_present, cell))
+                .map(|w| (w.heights[cell], w.states[cell])),
+            biome: s.biomes[cell],
+        }),
+        _ => None,
+    }
+}
+
+pub fn spans(tile: &TileColumns, cell: usize) -> &[Span] {
+    if cell >= tile_len(tile) {
+        return &[];
+    }
+    let (start, end) = match &tile.offsets {
+        SpanOffsets::Empty(_) => return &[],
+        SpanOffsets::U16(offsets) => (usize::from(offsets[cell]), usize::from(offsets[cell + 1])),
+        SpanOffsets::U32(offsets) => (offsets[cell] as usize, offsets[cell + 1] as usize),
+    };
+    tile.spans.get(start..end).unwrap_or_default()
+}
 
 pub fn priority(
     x: i32,
@@ -23,14 +96,11 @@ pub fn priority(
 
 pub fn snapshots(
     lod: &horizon_client::lod::Lod,
-    known: &BTreeMap<(i32, i32, u8), usize>,
+    known: &BTreeMap<(i32, i32, u8), Weak<TileColumns>>,
     focus: [f64; 2],
     span: [f64; 2],
     limit: usize,
-) -> Vec<(
-    horizon_client::lod::TileKey,
-    Arc<Vec<horizon_client::lod::Column>>,
-)> {
+) -> Vec<(horizon_client::lod::TileKey, Arc<TileColumns>)> {
     let limit = limit.min(8);
     if limit == 0 {
         return Vec::new();
@@ -39,10 +109,12 @@ pub fn snapshots(
         .ready
         .iter()
         .filter(|(key, columns)| {
-            known.get(&(key.x, key.z, key.level)).copied() != Some(Arc::as_ptr(columns) as usize)
+            known
+                .get(&(key.x, key.z, key.level))
+                .is_none_or(|source| source.as_ptr() != Arc::as_ptr(columns))
         })
         .filter(|(_, columns)| {
-            columns.len() == 256 && columns.iter().any(|column| column.surface.is_some())
+            tile_len(columns) == TILE_CELLS && !matches!(columns.surface, TileSurface::None)
         })
         .map(|(key, columns)| (priority(key.x, key.z, key.level, focus, span), key, columns))
         .collect();

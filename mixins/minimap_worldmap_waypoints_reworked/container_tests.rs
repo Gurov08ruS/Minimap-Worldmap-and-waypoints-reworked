@@ -199,7 +199,7 @@ macro_rules! define_tests {
             }
             #[test]
             fn future_format_and_visual_revision_are_never_rewritten() {
-                for (schema, visual) in [(SCHEMA + 1, 0), (SCHEMA, VISUAL_REVISION + 1)] {
+                for (schema, visual) in [(SCHEMA + 1, 0), (SCHEMA, SAVED_REFERENCE_REVISION + 1)] {
                     let dir = TestDir::new("future-manager");
                     let world = "save:future";
                     let path = world_path(&dir.0, world);

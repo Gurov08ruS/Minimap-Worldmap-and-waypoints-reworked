@@ -29,7 +29,12 @@ def inputs():
     if (native['horizon'], native['mixins']) != (compat['horizon_revision'], compat['horizon_mixins_revision']):
         raise ValueError('manifest and SDK compatibility pins differ')
     files = {'horizon-mod.toml': ROOT / 'horizon-mod.toml', 'Cargo.toml': ROOT / 'native/Cargo.toml.in',
-             'src/lib.rs': ROOT / 'native/lib.rs', 'src/runtime.rs': BUNDLE / 'runtime.rs',
+             'Cargo.lock': ROOT / 'native/registry.Cargo.lock',
+             'src/lib.rs': ROOT / 'native/lib.rs', 'src/palette.rs': ROOT / 'native/palette.rs',
+             'src/sharing.rs': ROOT / 'native/sharing.rs',
+             'src/world_markers.rs': ROOT / 'native/world_markers.rs',
+             'src/appearance.rs': ROOT / 'native/appearance.rs',
+             'src/runtime.rs': BUNDLE / 'runtime.rs',
              'icon.png': ROOT / 'assets/icon.png'}
     for row in native.get('module', []) + native.get('mixin', []):
         path = row.get('source', row.get('helper'))

@@ -21,6 +21,7 @@ ROOT = package.ROOT
 COMPAT = json.loads((ROOT / 'compatibility.json').read_text())
 PIN = COMPAT['horizon_revision']
 REPORT = ROOT / 'target/sdk-build.json'
+ISOLATED_LAUNCHER = ROOT / 'target/modern-launcher-data'
 
 
 def digest(path):
@@ -38,7 +39,8 @@ def executable(explicit, variable, candidates, command):
 
 
 def launcher(explicit=None):
-    return executable(explicit, 'HORIZON_LAUNCHER', [ROOT / 'target/launcher-0.2.88/horizon-launcher',
+    return executable(explicit, 'HORIZON_LAUNCHER', [ROOT / 'target/launcher-0.2.102/squashfs-root/usr/bin/horizon-launcher',
+        ROOT / 'target/launcher-0.2.88/horizon-launcher',
         ROOT / 'target/installed-launcher/squashfs-root/usr/bin/horizon-launcher',
         ROOT / 'target/modern-launcher/squashfs-root/usr/bin/horizon-launcher',
         ROOT / 'target/ci/launcher/squashfs-root/usr/bin/horizon-launcher'], 'horizon-launcher')
@@ -67,7 +69,7 @@ def owned(path):
 
 
 def sdk_environment(args):
-    home = owned(args.launcher_home or (ROOT / 'target/modern-launcher-data' if (ROOT / 'target/modern-launcher-data').exists() else ROOT / 'target/sdk-launcher'))
+    home = owned(args.launcher_home or (ISOLATED_LAUNCHER if ISOLATED_LAUNCHER.exists() else ROOT / 'target/sdk-launcher'))
     game = owned(args.game_home or (ROOT / 'target/modern-game-home' if (ROOT / 'target/modern-game-home').exists() else ROOT / 'target/sdk-game'))
     env = dict(os.environ, HORIZON_LAUNCHER_HOME=str(home), HORIZON_HOME=str(game), RUSTUP_TOOLCHAIN=COMPAT['sdk_rust'])
     return home, game, env
@@ -109,6 +111,20 @@ def reuse_base(base, home):
     shutil.copytree(base, destination, copy_function=copy_link, symlinks=True)
 
 
+def compiled_mod(patch, mod_id):
+    if patch.name == 'fnr':
+        return patch.parent / 'native-api' / mod_id
+    return patch / 'staged' / mod_id
+
+
+def compiled_source(name, source):
+    expected = source.read_bytes()
+    if name == 'src/lib.rs':
+        # The SDK supplies its native-library entry, outside the package.
+        expected += b'\n#[allow(unsafe_code)]\n#[path = "__horizon_entry.rs"] mod __horizon_entry;\n'
+    return expected
+
+
 def build(args):
     started = time.monotonic()
     original = checkout_snapshot(args.horizon)
@@ -123,7 +139,7 @@ def build(args):
         run([exe, 'instance', 'create', 'SDK migration'], env, ROOT / 'target/sdk-instance.log')
     destination = instance / 'horizon-native-mods'
     destination.mkdir(parents=True, exist_ok=True)
-    manifest, _ = package.inputs()
+    manifest, files = package.inputs()
     shutil.copyfile(artifact['file'], destination / f"{manifest['id']}.hmod")
     settings = instance / 'horizon-mods.txt'
     key = f"mod.{manifest['id']}"
@@ -138,10 +154,22 @@ def build(args):
     versions = re.findall(r'(native-[0-9a-f]+-[0-9a-f]+) built', output)
     if not versions:
         raise ValueError('launcher did not report a built version')
-    candidates = list((home / 'native/prebuilt-build').glob(f'rustc-{PIN[:12]}-*/patch-workspace'))
+    prebuilt = home / 'native/prebuilt-build'
+    candidates = [p.parent for pattern in (
+        f'rustc-{PIN[:12]}-*/patch-workspace',
+        f'{PIN[:12]}-*/stage-*/fnr/patch-workspace',
+    ) for p in prebuilt.glob(pattern)]
+    # The registry build route uses its own stage. Match the current archive
+    # before considering the timestamps of legacy or other registry builds.
+    sources = {name: compiled_source(name, path) for name, path in files.items()
+               if name.endswith('.rs') or name == 'Cargo.lock'}
+    candidates = [patch for patch in candidates
+                  if all((compiled_mod(patch, manifest['id']) / name).is_file()
+                         and (compiled_mod(patch, manifest['id']) / name).read_bytes() == expected
+                         for name, expected in sources.items())]
     if not candidates:
-        raise ValueError('no compiled SDK function-replacement workspace found')
-    patch = max(candidates, key=lambda p: max(file.stat().st_mtime_ns for file in p.parent.glob(f"*{manifest['id']}.fingerprint"))).parent
+        raise ValueError('no compiled SDK function-replacement workspace matches the package')
+    patch = max(candidates, key=lambda p: p.stat().st_mtime_ns)
     source = home / 'native/source' / PIN
     for name, expected in COMPAT['source_sha256'].items():
         if digest(source / name) != expected:
@@ -154,6 +182,12 @@ def build(args):
                   source=str(source), seconds=time.monotonic() - started,
                   original_checkout_unchanged=True, native_build=True)
     REPORT.write_text(json.dumps(record, indent=2) + '\n')
+    if home == ISOLATED_LAUNCHER:
+        try:
+            run([exe, 'storage', '--clear', 'spare-game-builds', '--json'], env,
+                ROOT / 'target/sdk-native-cleanup.log')
+        except ValueError as error:
+            print(f'Skipped cleanup of spare native game builds: {error}', file=sys.stderr)
     return record
 
 
@@ -173,14 +207,10 @@ def audit(record):
     actual = data.get('injections', [])
     if data['schema'] != COMPAT['mixin_schema'] or {row['injection_id'] for row in actual} != {row['id'] for row in manifest['native']['mixin']}:
         raise ValueError('SDK Mixins plan does not match the declared injection set')
-    staged = patch / 'staged' / manifest['id']
+    staged = compiled_mod(patch, manifest['id'])
     for name, source in files.items():
-        if name.endswith('.rs'):
-            expected = source.read_bytes()
-            if name == 'src/lib.rs':
-                # The SDK supplies its native-library entry, outside the package.
-                expected += b'\n#[allow(unsafe_code)]\n#[path = "__horizon_entry.rs"] mod __horizon_entry;\n'
-            if (staged / name).read_bytes() != expected:
+        if name.endswith('.rs') or name == 'Cargo.lock':
+            if (staged / name).read_bytes() != compiled_source(name, source):
                 raise ValueError(f'compiled mod payload differs: {name}')
     run(['cargo', 'run', '--locked', '--offline', '--quiet', '-p', 'native-mod-source-audit', '--',
          patch / 'patch-workspace', patch / 'patch-applied', plan], log=ROOT / 'target/sdk-ast-audit.log')

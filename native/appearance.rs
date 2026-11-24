@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Resource-pack-aware map decorations drawn through Horizon's public GUI API.
+use crate::{
+    palette::{decode_texture, pixel_rgba, texture_resource},
+    runtime::{
+        Dimension, MOD_ID,
+        maps::Portal,
+        minimap::{ArrowStyle, PlayerMarkerKind, Settings, SpearStyle},
+    },
+};
+use mod_api::{ClientHost, DrawContext, Identifier, ItemKey, PackType, TextureAtlasRegistration};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+const BUTTON: &str = "gui/sprites/widget/button";
+const ICON_SIZE: usize = 16;
+const PORTAL_SPRITES: [&str; 4] = ["nether_portal", "end_frame", "end_portal", "end_gateway"];
+
+pub(crate) fn atlas() -> TextureAtlasRegistration {
+    let id = Identifier::from_parts(MOD_ID, "map_icons").expect("valid map atlas id");
+    TextureAtlasRegistration {
+        atlas: id.clone(),
+        definition: id,
+    }
+}
+
+struct Image {
+    info: png::OutputInfo,
+    pixels: Vec<u8>,
+}
+
+impl Image {
+    fn load(host: &dyn ClientHost, path: &str) -> Option<Self> {
+        let bytes = host.resource(PackType::ClientResources, &texture_resource(path)?)?;
+        let (info, pixels) = decode_texture(&bytes)?;
+        Some(Self { info, pixels })
+    }
+
+    fn rgba(&self, x: u32, y: u32) -> [u8; 4] {
+        let samples = self.info.color_type.samples();
+        let index = y as usize * self.info.line_size + x as usize * samples;
+        pixel_rgba(&self.pixels[index..index + samples])
+    }
+}
+
+struct AtlasIcon {
+    name: String,
+    size: [u32; 2],
+}
+
+impl AtlasIcon {
+    fn draw(&self, draw: &mut dyn DrawContext, dst: [f32; 4]) -> bool {
+        self.draw_crop(draw, dst, [0., 0., 1., 1.])
+    }
+
+    fn draw_crop(&self, draw: &mut dyn DrawContext, dst: [f32; 4], crop: [f32; 4]) -> bool {
+        let [w, h] = self.size.map(|v| v as f32);
+        let [x, y, width, height] = crop;
+        draw.sprite(&self.name, [x * w, y * h, width * w, height * h], dst, None)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PixelRun {
+    x: usize,
+    y: usize,
+    width: usize,
+    argb: u32,
+}
+
+fn runs(pixels: &[u32; ICON_SIZE * ICON_SIZE]) -> Vec<PixelRun> {
+    let mut result = Vec::new();
+    for (y, row) in pixels.chunks_exact(ICON_SIZE).enumerate() {
+        let mut x = 0;
+        while x < ICON_SIZE {
+            let start = x;
+            let argb = row[x];
+            x += 1;
+            while x < ICON_SIZE && row[x] == argb {
+                x += 1;
+            }
+            if argb >> 24 != 0 {
+                result.push(PixelRun {
+                    x: start,
+                    y,
+                    width: x - start,
+                    argb,
+                });
+            }
+        }
+    }
+    result
+}
+
+struct MarkerIcon {
+    outline: Vec<PixelRun>,
+    body: Vec<PixelRun>,
+    overlay: Vec<PixelRun>,
+}
+
+fn item_pixels(
+    host: &dyn ClientHost,
+    name: &str,
+    tint: [u8; 3],
+) -> Option<[u32; ICON_SIZE * ICON_SIZE]> {
+    let image = Image::load(host, &format!("item/{name}"))?;
+    let pixels = std::array::from_fn(|index| {
+        let x = index % ICON_SIZE;
+        let y = index / ICON_SIZE;
+        // Pixel art stays crisp at high pack resolutions. Read only the first
+        // square if a pack uses an animated strip for the inventory sprite.
+        let side = image.info.width.min(image.info.height);
+        let sample = |p: usize| ((p * 2 + 1) as u32 * side / (2 * ICON_SIZE as u32)).min(side - 1);
+        let [r, g, b, a] = image.rgba(sample(x), sample(y));
+        let shade = |value, tint| (u16::from(value) * u16::from(tint) / 255) as u8;
+        u32::from_be_bytes([a, shade(r, tint[0]), shade(g, tint[1]), shade(b, tint[2])])
+    });
+    pixels
+        .iter()
+        .any(|pixel| pixel >> 24 != 0)
+        .then_some(pixels)
+}
+
+impl MarkerIcon {
+    fn load(host: &dyn ClientHost, name: &str) -> Option<Self> {
+        let (base, head) = if name == "tipped_arrow" {
+            (
+                item_pixels(host, "tipped_arrow_base", [255; 3])?,
+                item_pixels(host, "tipped_arrow_head", [107, 163, 230]),
+            )
+        } else {
+            (item_pixels(host, name, [255; 3])?, None)
+        };
+        let opaque = |index: usize| {
+            base[index] >> 24 > 96 || head.as_ref().is_some_and(|head| head[index] >> 24 > 96)
+        };
+        let outline = std::array::from_fn(|i| {
+            let x = i % ICON_SIZE;
+            let y = i / ICON_SIZE;
+            let adjacent = (x > 0 && opaque(i - 1))
+                || (x + 1 < ICON_SIZE && opaque(i + 1))
+                || (y > 0 && opaque(i - ICON_SIZE))
+                || (y + 1 < ICON_SIZE && opaque(i + ICON_SIZE));
+            if !opaque(i) && adjacent {
+                0xc9161820
+            } else {
+                0
+            }
+        });
+        Some(Self {
+            outline: runs(&outline),
+            body: runs(&base),
+            overlay: head.as_ref().map_or_else(Vec::new, runs),
+        })
+    }
+}
+
+struct FrameColors {
+    border: u32,
+    face: u32,
+}
+impl Default for FrameColors {
+    fn default() -> Self {
+        Self {
+            border: 0xff000000,
+            face: 0xff6e6e6e,
+        }
+    }
+}
+
+fn frame_colors(image: &Image) -> FrameColors {
+    let [w, h] = [image.info.width, image.info.height];
+    let read = |x, y| {
+        let [r, g, b, a] = image.rgba(x, y);
+        (a != 0).then_some(u32::from_be_bytes([a, r, g, b]))
+    };
+    let defaults = FrameColors::default();
+    FrameColors {
+        border: read(0, h / 2)
+            .or_else(|| read(w / 2, 0))
+            .unwrap_or(defaults.border),
+        face: read(w / 2, h / 2).unwrap_or(defaults.face),
+    }
+}
+
+#[derive(Default)]
+struct Appearance {
+    grass: Option<ItemKey>,
+    icons: [Option<AtlasIcon>; PORTAL_SPRITES.len()],
+    arrows: [Option<MarkerIcon>; ArrowStyle::ALL.len()],
+    spears: [Option<MarkerIcon>; SpearStyle::ALL.len()],
+    frame: FrameColors,
+    button: bool,
+}
+
+fn resources() -> MutexGuard<'static, Appearance> {
+    static APPEARANCE: OnceLock<Mutex<Appearance>> = OnceLock::new();
+    APPEARANCE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn refresh(host: &dyn ClientHost) {
+    let atlas = atlas();
+    let icons = PORTAL_SPRITES.map(|path| {
+        let sprite = atlas.sprite_name(&Identifier::from_parts(MOD_ID, path).ok()?);
+        let [w, h] = host.gui_sprite(&sprite)?.size;
+        // The portal has square animation frames. If an atlas passes
+        // through the strip, use its first frame instead of squeezing it.
+        let height = if path == "nether_portal" { h.min(w) } else { h };
+        Some(AtlasIcon {
+            name: sprite.to_string(),
+            size: [w, height],
+        })
+    });
+    let grass = Identifier::parse("minecraft:grass_block")
+        .ok()
+        .and_then(|id| host.item_key(&id));
+    let arrows = ArrowStyle::ALL.map(|style| MarkerIcon::load(host, style.name()));
+    let spears = SpearStyle::ALL.map(|style| MarkerIcon::load(host, style.name()));
+    let frame = Image::load(host, BUTTON)
+        .as_ref()
+        .map_or_else(FrameColors::default, frame_colors);
+    let button = Identifier::parse(BUTTON)
+        .ok()
+        .is_some_and(|id| host.gui_sprite(&id).is_some());
+    *resources() = Appearance {
+        grass,
+        icons,
+        arrows,
+        spears,
+        frame,
+        button,
+    };
+}
+
+pub fn dimension_icon(draw: &mut dyn DrawContext, dimension: Dimension, at: [f32; 2]) -> bool {
+    let appearance = resources();
+    let [x, y] = at;
+    match dimension {
+        Dimension::Player => false,
+        Dimension::Overworld => appearance
+            .grass
+            .is_some_and(|item| draw.item(item, at, 16.)),
+        Dimension::Nether => appearance.icons[0].as_ref().is_some_and(|icon| {
+            draw.fill([x + 1., y, 14., 16.], 0xff20172a);
+            icon.draw(draw, [x + 3., y + 2., 10., 12.])
+        }),
+        Dimension::End => appearance.icons[1].as_ref().is_some_and(|icon| {
+            draw.fill([x, y, 16., 16.], 0xff191724);
+            icon.draw(draw, [x + 1., y + 1., 14., 14.])
+        }),
+    }
+}
+
+pub fn portal_marker(draw: &mut dyn DrawContext, kind: Portal, [x, y]: [f32; 2]) -> bool {
+    let appearance = resources();
+    let index = match kind {
+        Portal::Nether => 0,
+        Portal::End => 2,
+        Portal::Gateway => 3,
+    };
+    let Some(icon) = appearance.icons[index].as_ref() else {
+        return false;
+    };
+    let border = 0xff15121c;
+    match kind {
+        Portal::Nether => {
+            draw.fill([x - 4., y - 6., 8., 12.], border);
+            icon.draw(draw, [x - 3., y - 5., 6., 10.])
+        }
+        Portal::End => {
+            draw.fill([x - 5., y - 5., 10., 10.], border);
+            draw.fill([x - 4., y - 4., 8., 8.], 0xffc7ce96);
+            icon.draw(draw, [x - 3., y - 3., 6., 6.])
+        }
+        Portal::Gateway => {
+            draw.quad([[x, y - 6.], [x + 6., y], [x, y + 6.], [x - 6., y]], border);
+            for (row, width) in [2., 4., 6., 8., 6., 4., 2.].into_iter().enumerate() {
+                let src_x = (8. - width) / 16.;
+                let _ = icon.draw_crop(
+                    draw,
+                    [x - width / 2., y - 3.5 + row as f32, width, 1.],
+                    [src_x, row as f32 / 7., width / 8., 1. / 7.],
+                );
+            }
+            true
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MarkerShade {
+    Normal,
+    OtherDimension,
+    Offline,
+}
+
+fn marker_color(color: u32, shade: MarkerShade) -> u32 {
+    let [a, r, g, b] = color.to_be_bytes();
+    let scaled = |v, factor: u8| (u16::from(v) * u16::from(factor) / 255) as u8;
+    match shade {
+        MarkerShade::Normal => color,
+        MarkerShade::OtherDimension => {
+            u32::from_be_bytes([scaled(a, 204), scaled(r, 184), scaled(g, 220), b])
+        }
+        MarkerShade::Offline => {
+            let gray = ((u16::from(r) * 3 + u16::from(g) * 6 + u16::from(b)) / 10) as u8;
+            u32::from_be_bytes([a, gray, gray, gray])
+        }
+    }
+}
+
+fn marker_transform(center: [f32; 2], forward: [f32; 2], size: f32, x: f32, y: f32) -> [f32; 2] {
+    // The default inventory textures point toward the upper-right.
+    let scale = size / ICON_SIZE as f32 * std::f32::consts::FRAC_1_SQRT_2;
+    let along = (x - y) * scale;
+    let across = (x + y - ICON_SIZE as f32) * scale;
+    [
+        center[0] + along * forward[0] - across * forward[1],
+        center[1] + along * forward[1] + across * forward[0],
+    ]
+}
+
+pub fn player_marker(
+    draw: &mut dyn DrawContext,
+    settings: &Settings,
+    center: [f32; 2],
+    forward: [f32; 2],
+    size: f32,
+    shade: MarkerShade,
+) -> bool {
+    if settings.player_marker == PlayerMarkerKind::Classic {
+        return false;
+    }
+    let appearance = resources();
+    let icon = match settings.player_marker {
+        PlayerMarkerKind::Classic => None,
+        PlayerMarkerKind::Arrow => appearance.arrows[settings.player_arrow as usize].as_ref(),
+        PlayerMarkerKind::Spear => appearance.spears[settings.player_spear as usize].as_ref(),
+    };
+    let Some(icon) = icon else {
+        return false;
+    };
+    let at = |x, y| marker_transform(center, forward, size, x, y);
+    for pixel in icon.outline.iter().chain(&icon.body).chain(&icon.overlay) {
+        let (x, y, w) = (pixel.x as f32, pixel.y as f32, pixel.width as f32);
+        draw.quad(
+            [at(x, y), at(x + w, y), at(x + w, y + 1.), at(x, y + 1.)],
+            marker_color(pixel.argb, shade),
+        );
+    }
+    true
+}
+
+fn disk(draw: &mut dyn DrawContext, center: [f32; 2], radius: f32, color: u32) {
+    let mut previous = [center[0] + radius, center[1]];
+    for index in 1..=64 {
+        let angle = std::f32::consts::TAU * index as f32 / 64.;
+        let (sin, cos) = angle.sin_cos();
+        let next = [center[0] + cos * radius, center[1] + sin * radius];
+        draw.quad([center, previous, next, center], color);
+        previous = next;
+    }
+}
+
+pub fn minimap_frame(draw: &mut dyn DrawContext, rect: [f32; 4], round: bool) {
+    let appearance = resources();
+    let [x, y, w, h] = rect;
+    if round {
+        let center = [x + w / 2., y + h / 2.];
+        disk(draw, center, w / 2., appearance.frame.border);
+        disk(draw, center, w / 2. - 1., appearance.frame.face);
+    } else if appearance.button {
+        draw.gui_nine_slice(BUTTON, rect, u32::MAX);
+    } else {
+        draw.fill(rect, appearance.frame.border);
+        draw.fill([x + 1., y + 1., w - 2., h - 2.], appearance.frame.face);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_frame_colors_follow_the_button_texture() {
+        let mut pixels = [0x10, 0x20, 0x30, 255].repeat(9);
+        pixels[16..20].copy_from_slice(&[0x73, 0x95, 0xb7, 255]);
+        let image = Image {
+            info: png::OutputInfo {
+                width: 3,
+                height: 3,
+                color_type: png::ColorType::Rgba,
+                bit_depth: png::BitDepth::Eight,
+                line_size: 12,
+            },
+            pixels,
+        };
+        let theme = frame_colors(&image);
+        assert_eq!(theme.border, 0xff102030);
+        assert_eq!(theme.face, 0xff7395b7);
+    }
+
+    #[test]
+    fn marker_texture_tip_follows_map_heading() {
+        let center = [40., 30.];
+        for forward in [[0., -1.], [0., 1.], [-1., 0.], [1., 0.]] {
+            let tip = marker_transform(center, forward, 16., 15., 1.);
+            let tail = marker_transform(center, forward, 16., 1., 15.);
+            for axis in 0..2 {
+                assert!(
+                    (tip[axis]
+                        - center[axis]
+                        - 14. * std::f32::consts::FRAC_1_SQRT_2 * forward[axis])
+                        .abs()
+                        < 0.001
+                );
+                assert!((tip[axis] + tail[axis] - 2. * center[axis]).abs() < 0.001);
+            }
+        }
+    }
+}

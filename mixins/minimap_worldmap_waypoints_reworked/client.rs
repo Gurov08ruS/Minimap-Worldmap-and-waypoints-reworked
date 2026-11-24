@@ -2,6 +2,7 @@
 // Engine adapter: this module is injected under game, never into the standalone library.
 use super::Game;
 use super::minimap_compat::MapAccess;
+use super::minimap_lod_adapter;
 use runtime::{Language, language, tr};
 
 macro_rules! localized_format {
@@ -16,17 +17,17 @@ macro_rules! localized_format {
     };
 }
 
+use ::minimap_worldmap_waypoints_reworked::appearance::{self, MarkerShade};
+use ::minimap_worldmap_waypoints_reworked::palette::{PaletteBuild, SurfaceColor, SurfacePalette};
 use ::minimap_worldmap_waypoints_reworked::runtime::{
     self as runtime, Dimension, Waypoint,
     maps::{self, Layer, Portal, View},
 };
-use horizon_client::{
-    chunk::Chunk, client_resources::ClientResources, extras::Corner, extras_hud::Corners,
-    hud::HudBatch, mesher::TintSource,
-};
-use horizon_core::geometry::Direction;
+use ::minimap_worldmap_waypoints_reworked::sharing;
+use horizon_client::{chunk::Chunk, extras::Corner, extras_hud::Corners, hud::HudBatch};
+use mod_api::{ClientHost, DrawContext, TintSource};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
@@ -48,6 +49,7 @@ struct CacheUi {
     deleting: bool,
     attention: bool,
     catalog_revision: u64,
+    displayed: Option<Arc<runtime::cache_manager::Snapshot>>,
     selected: Option<String>,
     scroll: runtime::ListScroll,
     scrollbar_grab: Option<f32>,
@@ -74,15 +76,22 @@ struct PreparedPreview {
     dimension: Dimension,
     layer: Layer,
     atlas: Arc<maps::TerrainAtlas>,
-    point: Option<[i32; 2]>,
-    column: Option<maps::CachedColumn>,
     portals: Arc<Vec<([i32; 3], Portal)>>,
 }
 
+#[derive(Clone)]
+struct PreviewProbe {
+    dimension: Dimension,
+    layer: Layer,
+    point: [i32; 2],
+    column: Option<maps::CachedColumn>,
+}
+
 struct CachePreview {
-    name: String,
     world: String,
     menu: Option<Menu>,
+    info: Option<Menu>,
+    info_scroll: runtime::ListScroll,
     form: Option<PreviewForm>,
     notice: Option<(String, Instant)>,
     waypoints: Vec<Waypoint>,
@@ -91,12 +100,14 @@ struct CachePreview {
     wake: std::sync::mpsc::SyncSender<()>,
     request: Arc<Mutex<Option<PreviewRequest>>>,
     prepared: Arc<Mutex<Option<PreparedPreview>>>,
+    hover: Arc<Mutex<Option<PreviewProbe>>>,
     response: std::sync::mpsc::Receiver<PreviewUpdate>,
     dimensions: Vec<maps::PreviewDimension>,
     layer_index: usize,
     position: Option<maps::LastPosition>,
     camera: maps::Camera,
     last_frame: Instant,
+    displayed: Option<(View, Option<[i32; 2]>)>,
     dimension: Dimension,
     uploaded: Option<Arc<maps::TerrainAtlas>>,
     page_images: PageImages,
@@ -170,6 +181,8 @@ struct Menu {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MenuAction {
     Copy,
+    ShareCoordinates,
+    ShareWaypoint,
     Waypoint,
     CopyDestination,
     Teleport,
@@ -182,230 +195,281 @@ enum MenuAction {
     Information,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LeafTint {
-    None,
-    Fixed(u32),
-    Grass,
-    Foliage,
-}
-
-#[derive(Clone, Copy)]
-struct LeafColor {
-    /// Mean colour of the leaf texture, without its tint.
-    rgb: u32,
-    tint: LeafTint,
-}
-
-impl LeafColor {
-    fn map_color(self, grass: Option<u32>, foliage: Option<u32>) -> Option<u32> {
-        let tint = match self.tint {
-            LeafTint::None => 0x00ff_ffff,
-            LeafTint::Fixed(color) => color,
-            LeafTint::Grass => grass?,
-            LeafTint::Foliage => foliage?,
-        };
-        Some(multiply_color(self.rgb, tint))
-    }
-}
-
-fn multiply_color(base: u32, tint: u32) -> u32 {
-    let channel = |shift: u32| ((((base >> shift) & 255) * ((tint >> shift) & 255)) / 255) & 255;
-    (channel(16) << 16) | (channel(8) << 8) | channel(0)
-}
-
-struct LeafPalette {
-    /// Block state id → the texture colour the game draws with, before tint.
-    states: BTreeMap<u32, LeafColor>,
-    snow: u32,
-    ice: u32,
-}
-impl Default for LeafPalette {
-    fn default() -> Self {
-        Self {
-            states: BTreeMap::new(),
-            snow: 0xffffff,
-            ice: 0xa0a0ff,
-        }
-    }
-}
-
-fn average_texture(resources: &ClientResources, name: &str) -> Option<u32> {
-    let pixels = resources.texture(name)?;
-    let mut sum = [0u64; 3];
-    let mut weight = 0u64;
-    for pixel in pixels.rgba.chunks_exact(4) {
-        let alpha = u64::from(pixel[3]);
-        if alpha == 0 {
-            continue;
-        }
-        for (total, value) in sum.iter_mut().zip(&pixel[..3]) {
-            *total += u64::from(*value) * alpha;
-        }
-        weight += alpha;
-    }
-    if weight == 0 {
-        return None;
-    }
-    let red = (sum[0] / weight) as u32;
-    let green = (sum[1] / weight) as u32;
-    let blue = (sum[2] / weight) as u32;
-    Some((red << 16) | (green << 8) | blue)
-}
-
-/// Mean texture colour and the game's tint source for every leaf block,
-/// including vines and lily pads, whose tint the map takes from the biome.
-/// Resource packs move the textures, so the result follows
-/// `block_sprites_version`.
-fn build_leaf_palette(game: &Game<'_>) -> LeafPalette {
-    let names =
-        horizon_client::block_sprites::texture_names(&game.pack.context.render.sprite_layers);
-    let states = horizon_client::block_sprites::Lookup::new(
-        &game.pack.context,
-        game.renderer
-            .as_ref()
-            .map_or(u32::MAX, |r| r.sprite_split()),
-        &names,
-    );
-    let resources = ClientResources::new(game.options.resources.clone());
-    let book = game.res.facts();
-    let mut textures = BTreeMap::<String, Option<u32>>::new();
-    let mut palette = LeafPalette::default();
-    for (index, facts) in book.states.iter().enumerate() {
-        let id = horizon_world::registry::BlockStateId(index as u32);
-        let name = facts.name.as_ref();
-        if let Some(rgb) = book
-            .states
-            .get(id.0 as usize)
-            .and_then(|state| horizon_client::blocks::MAP_COLORS.get(state.map_color as usize))
-        {
-            if name == "minecraft:snow_block" {
-                palette.snow = *rgb;
-            }
-            if name == "minecraft:ice" {
-                palette.ice = *rgb;
-            }
-        }
-        let tinted_block = name.contains("leaves")
-            || matches!(name, "minecraft:vine" | "minecraft:lily_pad")
-            || book.states.get(id.0 as usize).is_some_and(|state| {
-                state
-                    .classes
-                    .iter()
-                    .any(|class| class.as_ref() == "LeavesBlock")
-            });
-        if !tinted_block {
-            continue;
-        }
-        let sprites = states.state(id);
-        let face = sprites.sides[Direction::Up as usize]
-            .first()
-            .or_else(|| sprites.sides.iter().find_map(|side| side.first()));
-        let Some(face) = face else {
-            continue;
-        };
-        let texture = face.texture.as_str();
-        let rgb = *textures
-            .entry(texture.to_owned())
-            .or_insert_with(|| average_texture(&resources, texture));
-        let Some(rgb) = rgb else {
-            continue;
-        };
-        let tint = if name == "minecraft:lily_pad" {
-            // Vanilla tints a lily pad with the biome's grass colour; the
-            // mesher's constant is only a fallback for its own drawing pass.
-            LeafTint::Grass
-        } else {
-            match face.tint {
-                None => LeafTint::None,
-                Some(TintSource::Fixed(color)) => LeafTint::Fixed(color),
-                Some(TintSource::Grass) => LeafTint::Grass,
-                Some(TintSource::Foliage) => LeafTint::Foliage,
-                // Dry foliage and water belong to non-leaf blocks; keep their
-                // map colour instead of pretending a wrong tint.
-                Some(_) => continue,
-            }
-        };
-        palette.states.insert(id.0, LeafColor { rgb, tint });
-    }
-    palette
-}
-
-#[derive(Clone, Copy, Default)]
-struct BiomeTints {
-    grass: Option<u32>,
-    foliage: Option<u32>,
-    water: Option<u32>,
-}
-
-// Minecraft blends the biome colours over a radius instead of switching at a
-// line. Sample a small grid around the block and average each requested tint.
-const BIOME_BLEND_RADIUS: i32 = 4;
-const BIOME_BLEND_STEP: i32 = 2;
-
-fn blend_biome_tints(
+fn blend_biome_tint(
     palette: &horizon_client::biome::Biomes,
     at: [i32; 2],
     radius: i32,
-    step: i32,
-    grass: bool,
-    foliage: bool,
-    water: bool,
+    tint: TintSource,
     mut biome: impl FnMut(i32, i32) -> Option<u16>,
-) -> BiomeTints {
-    if !(grass || foliage || water) {
-        return BiomeTints::default();
-    }
-    let step = step.max(1);
-    let mut sums = [[0u64; 3]; 3];
-    let mut counts = [0u64; 3];
-    let mut dz = -radius;
-    while dz <= radius {
-        let mut dx = -radius;
-        while dx <= radius {
+) -> Option<u32> {
+    let mut sum = [0u64; 3];
+    let mut count = 0;
+    for dz in -radius..=radius {
+        for dx in -radius..=radius {
             let x = at[0].saturating_add(dx);
             let z = at[1].saturating_add(dz);
             if let Some(id) = biome(x, z)
                 && let Some(info) = palette.list.get(usize::from(id))
             {
-                if grass {
-                    add_color(
-                        &mut sums[0],
-                        &mut counts[0],
-                        palette.grass(id, f64::from(x), f64::from(z)),
-                    );
+                let rgb = match tint {
+                    TintSource::Grass => palette.grass(id, f64::from(x), f64::from(z)),
+                    TintSource::Foliage => info.foliage,
+                    TintSource::DryFoliage => info.dry_foliage,
+                    TintSource::Water => info.water,
+                    _ => return None,
+                };
+                for (channel, shift) in sum.iter_mut().zip([16, 8, 0]) {
+                    *channel += u64::from((rgb >> shift) & 255);
                 }
-                if foliage {
-                    add_color(&mut sums[1], &mut counts[1], info.foliage);
-                }
-                if water {
-                    add_color(&mut sums[2], &mut counts[2], info.water);
-                }
+                count += 1;
             }
-            dx += step;
         }
-        dz += step;
     }
-    BiomeTints {
-        grass: average_color(sums[0], counts[0]),
-        foliage: average_color(sums[1], counts[1]),
-        water: average_color(sums[2], counts[2]),
-    }
-}
-
-fn add_color(sum: &mut [u64; 3], count: &mut u64, color: u32) {
-    for (channel, shift) in sum.iter_mut().zip([16, 8, 0]) {
-        *channel += u64::from((color >> shift) & 255);
-    }
-    *count += 1;
-}
-
-fn average_color(sum: [u64; 3], count: u64) -> Option<u32> {
     if count == 0 {
         return None;
     }
-    let channel = |index: usize| (sum[index] / count) as u32;
-    Some((channel(0) << 16) | (channel(1) << 8) | channel(2))
+    let [red, green, blue] = sum.map(|value| (value / count) as u32);
+    Some((red << 16) | (green << 8) | blue)
+}
+
+fn surface_rgb(
+    name: &str,
+    base: u32,
+    texture: Option<SurfaceColor>,
+    water: bool,
+    live_tint: Option<u32>,
+    tint: impl Fn(TintSource) -> Option<u32>,
+) -> u32 {
+    if let Some(texture) = texture {
+        return texture.tinted(live_tint, tint);
+    }
+    if water {
+        return tint(TintSource::Water).unwrap_or(if base == 0 { 0x3f76e4 } else { base });
+    }
+    plant_color(name).unwrap_or_else(|| {
+        let grass = maps::needs_grass_tint(name)
+            .then(|| tint(TintSource::Grass))
+            .flatten();
+        let foliage = maps::needs_foliage_tint(name)
+            .then(|| tint(TintSource::Foliage))
+            .flatten();
+        maps::block_map_color(name, base, grass, foliage)
+    })
+}
+
+#[derive(Default)]
+struct PaletteState {
+    version: Option<u64>,
+    ready: Option<SurfacePalette>,
+    build: Option<PaletteBuild>,
+    blend_radius: i32,
+    sample_revision: u64,
+}
+
+fn update_surface_palette(game: &Game<'_>, state: &mut State) {
+    let _timing = runtime::profiling::measure("surface-palette");
+    let host: &dyn mod_api::ClientHost = game;
+    let version = host.block_sprites_version();
+    let radius = host.graphics_options().biome_blend.clamp(0, 7);
+    let mut resample = state.palette.blend_radius != radius;
+    state.palette.blend_radius = radius;
+    let registry = &game.pack.context.assets.registry;
+    if state.palette.version != Some(version) {
+        let book = game.res.facts();
+        let mut priority = std::collections::VecDeque::new();
+        let mut ordinary = std::collections::VecDeque::new();
+        for (index, info) in book.states.iter().enumerate() {
+            let id = horizon_world::registry::BlockStateId(index as u32);
+            if book.is_air(id) || maps::hidden_ground_cover(&info.name, &info.classes) {
+                continue;
+            }
+            let first = matches!(
+                info.name.as_ref(),
+                "minecraft:grass_block"
+                    | "minecraft:dirt"
+                    | "minecraft:coarse_dirt"
+                    | "minecraft:rooted_dirt"
+                    | "minecraft:dirt_path"
+                    | "minecraft:farmland"
+                    | "minecraft:podzol"
+                    | "minecraft:mycelium"
+                    | "minecraft:stone"
+                    | "minecraft:sand"
+                    | "minecraft:gravel"
+                    | "minecraft:water"
+                    | "minecraft:snow_block"
+                    | "minecraft:snow"
+                    | "minecraft:ice"
+                    | "minecraft:netherrack"
+                    | "minecraft:end_stone"
+            );
+            if first {
+                priority.push_back(id.0);
+            } else if !matches!(
+                info.render_shape,
+                horizon_client::blocks::RenderShape::Invisible
+            ) {
+                ordinary.push_back(id.0);
+            }
+        }
+        priority.append(&mut ordinary);
+        state.palette.version = Some(version);
+        state.palette.build = Some(PaletteBuild::new(book.states.len(), priority));
+    }
+    if let Some(build) = &mut state.palette.build
+        && let Some((palette, complete)) = build.advance(host, |id| {
+            let block = registry.state(horizon_world::registry::BlockStateId(id))?;
+            if block.properties.is_empty() {
+                return host.block_state_id(&block.name);
+            }
+            let properties = block
+                .properties
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>();
+            host.block_state_id(&format!("{}[{}]", block.name, properties.join(",")))
+        })
+    {
+        state.palette.ready = Some(palette);
+        if complete {
+            state.palette.build = None;
+        }
+        resample = true;
+    }
+    if resample {
+        state.palette.sample_revision += 1;
+        state.seen.clear();
+        state.lod_sources.clear();
+    }
+}
+
+fn texture_color(palette: Option<&SurfacePalette>, state: u32) -> Option<SurfaceColor> {
+    palette?.get(state as usize).copied().flatten()
+}
+
+type SurfaceTints = [Option<(i32, u32)>; 256];
+
+struct TintQuery {
+    column: usize,
+    at: [i32; 3],
+    state: mod_api::BlockState,
+    tint_index: i32,
+}
+
+struct TintTile {
+    chunk: (i32, i32),
+    dimension: Dimension,
+    palette_revision: u64,
+    source: Weak<Chunk>,
+    snapshot: Arc<super::minimap_compat::Snapshot>,
+    next_column: usize,
+    queries: std::vec::IntoIter<TintQuery>,
+    tints: SurfaceTints,
+    sample: Arc<dyn Fn(SurfaceTints) -> maps::Tile + Send + Sync>,
+}
+
+fn surface_tint_queries(
+    host: &dyn mod_api::ClientHost,
+    palette: &SurfacePalette,
+    snapshot: &super::minimap_compat::Snapshot,
+    chunk: (i32, i32),
+    columns: std::ops::Range<usize>,
+) -> Vec<TintQuery> {
+    let first = columns.start;
+    let positions: Vec<_> = columns
+        .map(|i| {
+            (
+                chunk.0 * 16 + (i % 16) as i32,
+                chunk.1 * 16 + (i / 16) as i32,
+            )
+        })
+        .collect();
+    let Ok(heights) = host.client_surface_heights(&positions, mod_api::Heightmap::MotionBlocking)
+    else {
+        return Vec::new();
+    };
+    positions
+        .into_iter()
+        .zip(heights)
+        .enumerate()
+        .filter_map(|(column, ((x, z), height))| {
+            let at = [x, height?.saturating_sub(1), z];
+            let (state, tint_index) =
+                texture_color(Some(palette), snapshot.block(at).0)?.tint_state?;
+            Some(TintQuery {
+                column: first + column,
+                at,
+                state,
+                tint_index,
+            })
+        })
+        .collect()
+}
+
+fn update_surface_tints(game: &Game<'_>, service: &maps::Service, state: &mut State, layer: Layer) {
+    let _timing = runtime::profiling::measure("surface-tints");
+    let host: &dyn mod_api::ClientHost = game;
+    let started = Instant::now();
+    for _ in 0..64 {
+        if started.elapsed() >= Duration::from_micros(800) {
+            break;
+        }
+        let Some(tile) = state.tint_tiles.front_mut() else {
+            break;
+        };
+        let current = tile.dimension == state.dimension
+            && tile.palette_revision == state.palette.sample_revision;
+        let live = current
+            && layer == Layer::Surface
+            && game
+                .world
+                .chunks
+                .get(&tile.chunk)
+                .is_some_and(|chunk| tile.source.as_ptr() == Arc::as_ptr(chunk));
+        if live {
+            if let Some(query) = tile.queries.next() {
+                tile.tints[query.column] = host
+                    .block_tint_color(query.state, query.tint_index, query.at)
+                    .map(|rgb| (query.at[1], rgb));
+                continue;
+            }
+            if let Some(palette) = &state.palette.ready
+                && tile.next_column < 256
+            {
+                let end = (tile.next_column + 16).min(256);
+                tile.queries = surface_tint_queries(
+                    host,
+                    palette,
+                    &tile.snapshot,
+                    tile.chunk,
+                    tile.next_column..end,
+                )
+                .into_iter();
+                tile.next_column = end;
+                continue;
+            }
+        }
+        // The snapshot still contains the chunk even when the game unloads
+        // it. Save it with the tints already available and retry on congestion.
+        let sample = tile.sample.clone();
+        let tints = tile.tints;
+        if !service.submit(
+            state.session,
+            tile.dimension,
+            Layer::Surface,
+            [tile.chunk.0, tile.chunk.1],
+            move || sample(tints),
+        ) {
+            break;
+        }
+        let tile = state.tint_tiles.pop_front().unwrap();
+        if current && layer == Layer::Surface {
+            state.seen.insert(
+                tile.chunk,
+                (tile.source, Layer::Surface, Instant::now(), live),
+            );
+        }
+    }
 }
 
 struct State {
@@ -413,7 +477,8 @@ struct State {
     world: String,
     session: u64,
     dimension: Dimension,
-    seen: BTreeMap<(i32, i32), (Weak<Chunk>, Layer, Instant)>,
+    seen: BTreeMap<(i32, i32), (Weak<Chunk>, Layer, Instant, bool)>,
+    tint_tiles: VecDeque<TintTile>,
     chunk_keys: BTreeSet<(i32, i32)>,
     chunk_revision: u64,
     chunk_cursor: Option<(i32, i32)>,
@@ -438,26 +503,17 @@ struct State {
     waypoint_scroll: runtime::ListScroll,
     waypoint_selected: Option<usize>,
     notice: Option<(String, Instant)>,
-    pending_copy: Option<String>,
     pending_command: Option<String>,
+    share: Option<ShareDialog>,
     map_focus: Option<Spot>,
     /// Chunks the server sent since the last sampling pass. A waypoint's biome
     /// is sampled when its chunk arrives, rather than polling every point.
-    biome_chunks: BTreeSet<(i32, i32)>,
-    leaves: Option<(u64, Arc<LeafPalette>)>,
+    palette: PaletteState,
+    saved_style: Option<Arc<Mutex<SavedMapStyle>>>,
     lod_elapsed: f64,
-    lod_sources:
-        BTreeMap<(Dimension, maps::LodKey), (Weak<Vec<horizon_client::lod::Column>>, Instant)>,
+    lod_sources: BTreeMap<(i32, i32, u8), Weak<horizon_client::lod::TileColumns>>,
     info: Option<Menu>,
     info_scroll: runtime::ListScroll,
-}
-fn known_lod_sources(state: &State, dimension: Dimension) -> BTreeMap<(i32, i32, u8), usize> {
-    state
-        .lod_sources
-        .iter()
-        .filter(|((d, _), (source, _))| *d == dimension && source.strong_count() != 0)
-        .map(|((_, key), (source, _))| ((key.x, key.z, key.level), source.as_ptr() as usize))
-        .collect()
 }
 impl Default for State {
     fn default() -> Self {
@@ -467,6 +523,7 @@ impl Default for State {
             session: 0,
             dimension: Dimension::Player,
             seen: BTreeMap::new(),
+            tint_tiles: VecDeque::new(),
             chunk_keys: BTreeSet::new(),
             chunk_revision: 0,
             chunk_cursor: None,
@@ -491,11 +548,11 @@ impl Default for State {
             waypoint_scroll: runtime::ListScroll::default(),
             waypoint_selected: None,
             notice: None,
-            pending_copy: None,
             pending_command: None,
+            share: None,
             map_focus: None,
-            biome_chunks: BTreeSet::new(),
-            leaves: None,
+            palette: PaletteState::default(),
+            saved_style: None,
             lod_elapsed: 1.0,
             lod_sources: BTreeMap::new(),
             info: None,
@@ -531,19 +588,6 @@ fn inside(mouse: [f32; 2], rect: [f32; 4]) -> bool {
         && mouse[1] >= rect[1]
         && mouse[0] < rect[0] + rect[2]
         && mouse[1] < rect[1] + rect[3]
-}
-
-// Ground cover the map leaves out: grass, ferns, bushes and dry grass.
-fn hidden_cover(classes: &[Arc<str>], name: &str) -> bool {
-    classes.iter().any(|class| {
-        matches!(
-            class.as_ref(),
-            "TallGrassBlock" | "DryVegetationBlock" | "BushBlock" | "FireflyBushBlock"
-        )
-    }) || matches!(
-        name,
-        "minecraft:tall_grass" | "minecraft:large_fern" | "minecraft:grass"
-    )
 }
 
 // Curated petal, crop and plant colours: the vanilla map colour of most plants
@@ -611,7 +655,6 @@ fn plant_color(name: &str) -> Option<u32> {
         "moss_carpet" | "pale_moss_carpet" | "moss_block" => 0x5f8f3f,
         "fern" | "short_grass" | "tall_grass" | "large_fern" => 0x4f8f3f,
         "dead_bush" | "bush" | "red_shrub" | "firefly_bush" => 0x8a6a3a,
-        "leaf_litter" => 0x8a6a3a,
         "pale_hanging_moss" => 0x8a9f8a,
         "hanging_roots" => 0x8a6a4a,
         "mangrove_roots" => 0x6a5a3a,
@@ -657,13 +700,7 @@ fn portal_tint(kind: Portal) -> (u32, u8) {
     }
 }
 
-fn draw_icon(
-    game: &Game<'_>,
-    batch: &mut HudBatch,
-    at: [f32; 2],
-    rows: [&str; 16],
-    colors: [u32; 3],
-) {
+fn draw_icon(draw: &mut dyn DrawContext, at: [f32; 2], rows: &[&str], colors: [u32; 3]) {
     for (y, row) in rows.iter().enumerate() {
         let bytes = row.as_bytes();
         let mut x = 0;
@@ -674,8 +711,7 @@ fn draw_icon(
                 x += 1;
             }
             if let Some(index) = color.checked_sub(b'1').filter(|i| *i < 3) {
-                game.native_fill(
-                    batch,
+                draw.fill(
                     [
                         at[0] + start as f32,
                         at[1] + y as f32,
@@ -690,6 +726,17 @@ fn draw_icon(
 }
 
 fn dimension_icon(game: &Game<'_>, batch: &mut HudBatch, dimension: Dimension, at: [f32; 2]) {
+    dimension_icon_sdk(
+        &mut super::host::draw::GameDrawContext::new(game, batch),
+        dimension,
+        at,
+    );
+}
+
+fn dimension_icon_sdk(draw: &mut dyn DrawContext, dimension: Dimension, at: [f32; 2]) {
+    if appearance::dimension_icon(draw, dimension, at) {
+        return;
+    }
     let (rows, colors) = match dimension {
         Dimension::Player => (
             [
@@ -776,27 +823,35 @@ fn dimension_icon(game: &Game<'_>, batch: &mut HudBatch, dimension: Dimension, a
             [0xffc6c78c, 0xff598f88, 0xff191d35],
         ),
     };
-    draw_icon(game, batch, at, rows, colors);
+    draw_icon(draw, at, &rows, colors);
 }
 
-fn known_biome(game: &Game<'_>, dimension: Dimension, at: [i32; 3]) -> Option<String> {
-    let player = game.native_player()?;
-    if player.dimension != dimension.id()
-        || !game
-            .world
-            .chunks
-            .contains_key(&(at[0].div_euclid(16), at[2].div_euclid(16)))
-    {
+fn biome_at(host: &dyn ClientHost, dimension: Dimension, at: [i32; 3]) -> Option<String> {
+    if host.dimension() != dimension.id() {
         return None;
     }
-    game.map_biome(at)
+    let level = host.local_player()?.level(host)?;
+    // The zoomed biome lookup can select a neighbouring chunk. Verify the
+    // actual column is present before writing a biome into a persistent map.
+    let (min_y, _) = level.height(host)?;
+    level.block_state(host, [at[0], min_y, at[2]])?;
+    level.client_biome(host, at)
 }
 
-fn localized_biome(id: &str) -> String {
-    horizon_client::lang::get_or(&format!("biome.{}", id.replace(':', ".")), id)
+fn localized_biome(host: &dyn ClientHost, id: &str) -> String {
+    host.translate(&format!("biome.{}", id.replace(':', ".")))
+        .unwrap_or_else(|| id.to_owned())
 }
 
 fn biome_icon(game: &Game<'_>, batch: &mut HudBatch, biome: Option<&str>, at: [f32; 2]) {
+    biome_icon_sdk(
+        &mut super::host::draw::GameDrawContext::new(game, batch),
+        biome,
+        at,
+    );
+}
+
+fn biome_icon_sdk(draw: &mut dyn DrawContext, biome: Option<&str>, at: [f32; 2]) {
     let icon = runtime::biome_pictogram(biome);
     for (y, row) in icon.rows.iter().enumerate() {
         let mut x = 0;
@@ -807,8 +862,7 @@ fn biome_icon(game: &Game<'_>, batch: &mut HudBatch, biome: Option<&str>, at: [f
                 x += 1;
             }
             if index != 0 {
-                game.native_fill(
-                    batch,
+                draw.fill(
                     [
                         at[0] + start as f32,
                         at[1] + y as f32,
@@ -825,38 +879,7 @@ fn biome_icon(game: &Game<'_>, batch: &mut HudBatch, biome: Option<&str>, at: [f
 // A small skull for automatic death waypoints, drawn from relative blocks so
 // it stays legible on the map, in the world and in the waypoint list.
 fn draw_skull(game: &Game<'_>, batch: &mut HudBatch, at: [f32; 2], size: f32) {
-    let u = size / 8.0;
-    let bone = 0xffe9e6dc;
-    let socket = 0xff14171c;
-    game.native_fill(
-        batch,
-        [at[0] - 3.0 * u, at[1] - 3.0 * u, 6.0 * u, 5.0 * u],
-        bone,
-    );
-    game.native_fill(
-        batch,
-        [at[0] - 2.0 * u, at[1] + 2.0 * u, 4.0 * u, 1.5 * u],
-        bone,
-    );
-    for x in [-2.0, 0.75] {
-        game.native_fill(
-            batch,
-            [at[0] + x * u, at[1] - 1.5 * u, 1.25 * u, 1.75 * u],
-            socket,
-        );
-    }
-    game.native_fill(
-        batch,
-        [at[0] - 0.5 * u, at[1] + 0.5 * u, 1.0 * u, 1.25 * u],
-        socket,
-    );
-    for x in [-1.0, 0.5] {
-        game.native_fill(
-            batch,
-            [at[0] + x * u, at[1] + 2.0 * u, 0.5 * u, 1.5 * u],
-            socket,
-        );
-    }
+    runtime::draw_waypoint_skull(at, size, |rect, color| game.native_fill(batch, rect, color));
 }
 
 fn portal_label(kind: Portal) -> &'static str {
@@ -930,10 +953,41 @@ fn highlight(game: &Game<'_>, batch: &mut HudBatch, view: &View, rect: [f32; 4],
     game.native_fill(batch, [left + width - line, top, line, height], 0xff000000);
 }
 
+fn highlight_chunk(
+    game: &Game<'_>,
+    batch: &mut HudBatch,
+    view: &View,
+    rect: [f32; 4],
+    block: [i32; 2],
+) {
+    let (chunk, _) = maps::chunk_region(block);
+    let [x, z] = chunk.map(|index| f64::from(index) * 16.);
+    let [left, top] = world_screen(view, rect, [x, z]);
+    let [right, bottom] = world_screen(view, rect, [x + 16., z + 16.]);
+    if right - left < 2. || bottom - top < 2. {
+        return;
+    }
+    let mut draw = super::host::draw::GameDrawContext::new(game, batch);
+    if draw.push_clip(rect).is_err() {
+        return;
+    }
+    draw.fill([left, top, right - left, bottom - top], 0x12ffffff);
+    for edge in [
+        [left, top, right - left, 1.],
+        [left, bottom - 1., right - left, 1.],
+        [left, top + 1., 1., bottom - top - 2.],
+        [right - 1., top + 1., 1., bottom - top - 2.],
+    ] {
+        draw.fill(edge, 0x4affffff);
+    }
+    draw.pop_clip();
+}
+
 struct PlayerMarker {
     at: [f64; 2],
     yaw: Option<f64>,
     colors: (u32, u32),
+    shade: MarkerShade,
 }
 
 fn draw_marker(
@@ -942,6 +996,7 @@ fn draw_marker(
     view: &View,
     rect: [f32; 4],
     marker: PlayerMarker,
+    settings: &runtime::minimap::Settings,
 ) {
     let pixel = view.screen_at(marker.at);
     let mut point = [
@@ -949,16 +1004,29 @@ fn draw_marker(
         rect[1] + pixel[1] as f32 * rect[3] / view.height as f32,
     ];
     let bounds = [rect[0] + 16., rect[1] + 42., rect[2] - 32., rect[3] - 100.];
-    let (forward, size) = if view.large
+    let (forward, size, has_heading) = if view.large
         && let Some((edge, forward)) = maps::edge_indicator(point, bounds)
     {
         point = edge;
-        (forward, 6.)
+        (forward, 6., true)
     } else if !inside(point, rect) {
         return;
     } else if let Some(yaw) = marker.yaw {
-        (view.player_heading(yaw, [rect[2], rect[3]]), 7.)
+        (view.player_heading(yaw, [rect[2], rect[3]]), 7., true)
     } else {
+        ([0., -1.], 7., false)
+    };
+    if appearance::player_marker(
+        &mut super::host::draw::GameDrawContext::new(game, batch),
+        settings,
+        point,
+        forward,
+        2. * size + 1.,
+        marker.shade,
+    ) {
+        return;
+    }
+    if !has_heading {
         game.native_fill(
             batch,
             [point[0] - 4., point[1] - 4., 8., 8.],
@@ -970,7 +1038,7 @@ fn draw_marker(
             marker.colors.1,
         );
         return;
-    };
+    }
     let [x, y] = point;
     let (border, fill) = marker.colors;
     let right = [-forward[1], forward[0]];
@@ -1025,7 +1093,11 @@ fn default_waypoint_color(state: &State) -> u32 {
 }
 
 fn fit_text(game: &Game<'_>, text: &str, width: f32) -> String {
-    if game.map_text_width(text) <= width {
+    fit_text_with(text, width, |s| game.map_text_width(s))
+}
+
+fn fit_text_with(text: &str, width: f32, measure: impl Fn(&str) -> f32) -> String {
+    if measure(text) <= width {
         return text.to_owned();
     }
     let mut out = String::new();
@@ -1033,7 +1105,7 @@ fn fit_text(game: &Game<'_>, text: &str, width: f32) -> String {
         let mut candidate = out.clone();
         candidate.push(c);
         candidate.push('…');
-        if game.map_text_width(&candidate) > width {
+        if measure(&candidate) > width {
             break;
         }
         out.push(c);
@@ -1059,7 +1131,7 @@ fn draw_waypoint(
     }
     let half = size / 2.0;
     let width = if waypoint.icon == runtime::WaypointIcon::Letter {
-        size.max(game.map_text_width(letter) + 4.)
+        size.max(sdk_text_width(game, letter) + 4.)
     } else {
         size
     };
@@ -1085,7 +1157,7 @@ fn draw_waypoint(
     game.map_text(
         batch,
         &letter,
-        [x - game.map_text_width(&letter) / 2.0, y - 4.0],
+        [x - sdk_text_width(game, &letter) / 2.0, y - 4.0],
         0xff201800,
         false,
     );
@@ -1105,6 +1177,22 @@ fn draw_portal_marker(
     if !inside([x, y], rect) {
         return;
     }
+    if view.round {
+        let dx = x - rect[0] - rect[2] / 2.;
+        let dy = y - rect[1] - rect[3] / 2.;
+        if dx.hypot(dy) + 6. > rect[2] / 2. {
+            return;
+        }
+    }
+    let mut draw = super::host::draw::GameDrawContext::new(game, batch);
+    if draw.push_clip(rect).is_ok() {
+        let textured = appearance::portal_marker(&mut draw, kind, [x, y]);
+        draw.pop_clip();
+        if textured {
+            return;
+        }
+    }
+    drop(draw);
     let (color, _) = portal_tint(kind);
     game.native_fill(batch, [x - 3.5, y - 3.5, 7.0, 7.0], 0xff101010);
     game.native_fill(batch, [x - 2.5, y - 2.5, 5.0, 5.0], color);
@@ -1144,7 +1232,7 @@ fn hovered_column(game: &Game<'_>, layer: Layer, block: [i32; 2]) -> Option<Colu
         let Some(entry) = facts.states.get(id.0 as usize) else {
             return false;
         };
-        if hidden_cover(entry.classes.as_ref(), entry.name.as_ref()) {
+        if maps::hidden_ground_cover(entry.name.as_ref(), entry.classes.as_ref()) {
             return false;
         }
         !facts.is_air(id)
@@ -1352,6 +1440,26 @@ fn menu_subtitle(
     })
 }
 
+fn share_waypoint_label() -> &'static str {
+    tr(
+        "Share waypoint in chat…",
+        "Поделиться вейпоинтом в чате…",
+        "Partager le repère dans le chat…",
+        "Compartir marcador en el chat…",
+        "Wegpunkt im Chat teilen…",
+    )
+}
+
+fn share_button_label() -> &'static str {
+    tr(
+        "Share…",
+        "Поделиться…",
+        "Partager…",
+        "Compartir…",
+        "Teilen…",
+    )
+}
+
 fn waypoint_menu(can_teleport: bool) -> Vec<(&'static str, MenuAction)> {
     let mut items = vec![
         (
@@ -1418,6 +1526,7 @@ fn menu_items(
 ) -> Vec<(&'static str, MenuAction)> {
     if menu.waypoint.is_some() {
         let mut items = waypoint_menu(teleport_allowed(game));
+        items.insert(0, (share_waypoint_label(), MenuAction::ShareWaypoint));
         items.push((
             if show_3d {
                 tr(
@@ -1441,16 +1550,7 @@ fn menu_items(
         return items;
     }
     let mut items = vec![
-        (
-            tr(
-                "Chunk and region information",
-                "Информация о чанке и регионе",
-                "Informations sur le chunk et la région",
-                "Información del chunk y la región",
-                "Chunk- und Regionsinformationen",
-            ),
-            MenuAction::Information,
-        ),
+        (chunk_information_label(), MenuAction::Information),
         (
             tr(
                 "Copy coordinates",
@@ -1460,6 +1560,16 @@ fn menu_items(
                 "Koordinaten kopieren",
             ),
             MenuAction::Copy,
+        ),
+        (
+            tr(
+                "Send coordinates to chat…",
+                "Отправить координаты в чат…",
+                "Envoyer les coordonnées dans le chat…",
+                "Enviar coordenadas al chat…",
+                "Koordinaten im Chat senden…",
+            ),
+            MenuAction::ShareCoordinates,
         ),
         (
             tr(
@@ -1545,18 +1655,18 @@ fn waypoint_show_3d(state: &State, spot: Spot) -> bool {
 }
 
 fn menu_layout(
-    game: &Game<'_>,
+    host: &dyn ClientHost,
     size: [f32; 2],
     menu: Menu,
     subtitle: Option<&str>,
     items: &[(&'static str, MenuAction)],
 ) -> ([f32; 4], Vec<[f32; 4]>) {
-    let mut width = game.map_text_width(&menu_title(menu));
+    let mut width = sdk_text_width(host, &menu_title(menu));
     if let Some(subtitle) = subtitle {
-        width = width.max(game.map_text_width(subtitle));
+        width = width.max(sdk_text_width(host, subtitle));
     }
     for (label, _) in items {
-        width = width.max(game.map_text_width(label));
+        width = width.max(sdk_text_width(host, label));
     }
     let width = (width + 32.).min((size[0] - 12.).clamp(40., 340.));
     let header = MENU_HEADER
@@ -1617,6 +1727,24 @@ fn default_waypoint_name(state: &State) -> String {
     )
 }
 
+fn copy_coordinates(game: &Game<'_>, state: &mut State, at: [i32; 3], success: &str) {
+    let [x, y, z] = at;
+    let host: &dyn mod_api::ClientHost = game;
+    let copied = host.set_clipboard_text(&format!("{x} {y} {z}"));
+    let message = if copied {
+        success
+    } else {
+        tr(
+            "Clipboard unavailable",
+            "Буфер обмена недоступен",
+            "Presse-papiers indisponible",
+            "Portapapeles no disponible",
+            "Zwischenablage nicht verfügbar",
+        )
+    };
+    state.notice = Some((message.into(), Instant::now()));
+}
+
 fn perform_menu(game: &Game<'_>, state: &mut State, menu: Menu, action: MenuAction) {
     let Some(player) = game.native_player() else {
         state.menu = None;
@@ -1631,19 +1759,39 @@ fn perform_menu(game: &Game<'_>, state: &mut State, menu: Menu, action: MenuActi
             state.info = Some(menu);
             state.info_scroll = runtime::ListScroll::default();
         }
-        MenuAction::Copy => {
-            state.pending_copy = Some(format!("{} {} {}", menu.block[0], y, menu.block[1]));
-            state.notice = Some((
-                tr(
-                    "Coordinates copied",
-                    "Координаты скопированы",
-                    "Coordonnées copiées",
-                    "Coordenadas copiadas",
-                    "Koordinaten kopiert",
-                )
-                .into(),
-                Instant::now(),
-            ));
+        MenuAction::Copy => copy_coordinates(
+            game,
+            state,
+            [menu.block[0], y, menu.block[1]],
+            tr(
+                "Coordinates copied",
+                "Координаты скопированы",
+                "Coordonnées copiées",
+                "Coordenadas copiadas",
+                "Koordinaten kopiert",
+            ),
+        ),
+        MenuAction::ShareCoordinates => {
+            let [x, z] = menu.block;
+            let height = menu.height.map_or_else(String::new, |y| {
+                let approximate = if menu.height_approximate { "≈" } else { "" };
+                format!("  Y {approximate}{y}")
+            });
+            open_share(
+                game,
+                state,
+                format!("{} · X {x}{height}  Z {z}", menu.dimension.label()),
+            );
+        }
+        MenuAction::ShareWaypoint => {
+            let controller = runtime::initialize(game.native_data_dir(runtime::MOD_ID));
+            if let Some(waypoint) = controller
+                .waypoints(&state.world)
+                .into_iter()
+                .find(|point| Some(waypoint_spot(point)) == menu.waypoint)
+            {
+                share_waypoint(game, state, &waypoint);
+            }
         }
         MenuAction::Waypoint => {
             let target = Target {
@@ -1664,18 +1812,18 @@ fn perform_menu(game: &Game<'_>, state: &mut State, menu: Menu, action: MenuActi
         }
         MenuAction::CopyDestination => {
             if let Some(PortalTarget::Exact { at, .. }) = target {
-                state.pending_copy = Some(format!("{} {} {}", at[0], at[1], at[2]));
-                state.notice = Some((
+                copy_coordinates(
+                    game,
+                    state,
+                    at,
                     tr(
                         "Destination coordinates copied",
                         "Координаты назначения скопированы",
                         "Coordonnées de destination copiées",
                         "Coordenadas del destino copiadas",
                         "Zielkoordinaten kopiert",
-                    )
-                    .into(),
-                    Instant::now(),
-                ));
+                    ),
+                );
             }
         }
         MenuAction::EditWaypoint | MenuAction::TeleportWaypoint => {
@@ -1784,71 +1932,76 @@ fn draw_context_menu(
     subtitle: Option<&str>,
     items: &[(&'static str, MenuAction)],
 ) {
-    let has_subtitle = subtitle.is_some();
-    let (rect, rows) = menu_layout(game, [batch.width, batch.height], menu, subtitle, items);
     let mouse = game.cursor();
+    draw_context_menu_sdk(
+        game,
+        &mut super::host::draw::GameDrawContext::new(game, batch),
+        mouse,
+        menu,
+        subtitle,
+        items,
+    );
+}
+
+fn draw_context_menu_sdk(
+    host: &dyn ClientHost,
+    draw: &mut dyn DrawContext,
+    mouse: [f32; 2],
+    menu: Menu,
+    subtitle: Option<&str>,
+    items: &[(&'static str, MenuAction)],
+) {
+    let has_subtitle = subtitle.is_some();
+    let (rect, rows) = menu_layout(host, draw.size(), menu, subtitle, items);
     let border = 0xff3a4553;
-    game.native_fill(batch, rect, 0xf01b2028);
-    game.native_fill(batch, [rect[0], rect[1], rect[2], 1.0], border);
-    game.native_fill(
-        batch,
-        [rect[0], rect[1] + rect[3] - 1.0, rect[2], 1.0],
-        border,
-    );
-    game.native_fill(batch, [rect[0], rect[1], 1.0, rect[3]], border);
-    game.native_fill(
-        batch,
-        [rect[0] + rect[2] - 1.0, rect[1], 1.0, rect[3]],
-        border,
-    );
-    game.map_text(
-        batch,
+    draw.fill(rect, 0xf01b2028);
+    draw.fill([rect[0], rect[1], rect[2], 1.0], border);
+    draw.fill([rect[0], rect[1] + rect[3] - 1.0, rect[2], 1.0], border);
+    draw.fill([rect[0], rect[1], 1.0, rect[3]], border);
+    draw.fill([rect[0] + rect[2] - 1.0, rect[1], 1.0, rect[3]], border);
+    draw.text(
         &menu_title(menu),
         [rect[0] + 8.0, rect[1] + 5.0],
-        0xffffff,
+        0xffffffff,
         true,
     );
     if let Some(subtitle) = subtitle {
-        game.map_text(
-            batch,
+        draw.text(
             subtitle,
             [rect[0] + 8.0, rect[1] + MENU_HEADER - 3.0],
-            0xd8b0ff,
+            0xffd8b0ff,
             false,
         );
     }
     let header = MENU_HEADER + if has_subtitle { MENU_SUBLINE } else { 0.0 };
-    game.native_fill(
-        batch,
+    draw.fill(
         [rect[0] + 4.0, rect[1] + header - 1.0, rect[2] - 8.0, 1.0],
         border,
     );
     for ((label, action), row) in items.iter().zip(rows) {
-        if inside(mouse, row) {
-            game.native_fill(batch, row, 0xff2e3a48);
-        }
-        paint_button_icon(
-            game,
-            batch,
-            action_icon(*action),
-            [row[0] + 5., row[1] + 4.],
+        let [x, y, w, h] = row;
+        button_background_sdk(draw, [x, y, w, h - 1.], true, inside(mouse, row));
+        paint_button_icon_sdk(draw, action_icon(*action), [x + 5., y + 3.], true);
+        draw.text(
+            &fit_text_with(label, row[2] - 23., |s| draw.text_width(s)),
+            [x + 18., y + 3.],
+            0xffffffff,
             true,
-        );
-        game.map_text(
-            batch,
-            &fit_text(game, label, row[2] - 23.),
-            [row[0] + 18., row[1] + 4.],
-            0xdddddd,
-            false,
         );
     }
 }
 
 fn draw_notice(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
-    if let Some(error) = runtime::initialize(game.native_data_dir(runtime::MOD_ID))
-        .maps
-        .status()
-    {
+    draw_notice_sdk(
+        &mut super::host::draw::GameDrawContext::new(game, batch),
+        runtime::initialize(game.native_data_dir(runtime::MOD_ID)),
+        state,
+    );
+}
+
+fn draw_notice_sdk(draw: &mut dyn DrawContext, controller: &runtime::Controller, state: &State) {
+    let [width, height] = draw.size();
+    if let Some(error) = controller.maps.status() {
         let text = localized_format!(
             "Map cache: {}",
             "Кеш карты: {}",
@@ -1857,12 +2010,8 @@ fn draw_notice(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
             "Karten-Cache: {}",
             error
         );
-        game.native_fill(
-            batch,
-            [0.0, batch.height - 20.0, batch.width, 20.0],
-            0xe0402020,
-        );
-        game.map_text(batch, &text, [6.0, batch.height - 15.0], 0xffffd24a, false);
+        draw.fill([0.0, height - 20.0, width, 20.0], 0xe0402020);
+        draw.text(&text, [6.0, height - 15.0], 0xffffd24a, false);
     }
     let Some((text, since)) = state.notice.as_ref() else {
         return;
@@ -1870,16 +2019,15 @@ fn draw_notice(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
     if since.elapsed() > Duration::from_secs(2) {
         return;
     }
-    let width = game.map_text_width(text);
-    let x = (batch.width - width) / 2.0;
-    let y = batch.height - 38.0;
-    game.native_fill(batch, [x - 7.0, y - 4.0, width + 14.0, 14.0], 0xd01b2028);
-    game.map_text(batch, text, [x, y], 0xffffd24a, true);
+    let text_width = draw.text_width(text);
+    let x = (width - text_width) / 2.0;
+    let y = height - 38.0;
+    draw.fill([x - 7.0, y - 4.0, text_width + 14.0, 14.0], 0xd01b2028);
+    draw.text(text, [x, y], 0xffffd24a, true);
 }
 
 #[derive(Clone, Copy)]
 enum ButtonIcon {
-    Plain,
     Add,
     Back,
     Edit,
@@ -1901,7 +2049,6 @@ enum ButtonIcon {
 impl ButtonIcon {
     fn art(self) -> ([&'static str; 8], [u32; 3]) {
         match self {
-            Self::Plain => (["........"; 8], [0; 3]),
             Self::Add => (
                 [
                     "........", "...11...", "...12...", ".111221.", ".122221.", "...12...",
@@ -2025,6 +2172,20 @@ fn paint_button_icon(
     at: [f32; 2],
     enabled: bool,
 ) {
+    paint_button_icon_sdk(
+        &mut super::host::draw::GameDrawContext::new(game, batch),
+        icon,
+        at,
+        enabled,
+    );
+}
+
+fn paint_button_icon_sdk(
+    draw: &mut dyn DrawContext,
+    icon: ButtonIcon,
+    at: [f32; 2],
+    enabled: bool,
+) {
     let (rows, colors) = icon.art();
     let colors = colors.map(|color| {
         if enabled {
@@ -2033,35 +2194,15 @@ fn paint_button_icon(
             (color & 0x00ffffff) | 0x60000000
         }
     });
-    for (y, row) in rows.iter().enumerate() {
-        let pixels = row.as_bytes();
-        let mut x = 0;
-        while x < pixels.len() {
-            let start = x;
-            let value = pixels[x];
-            x += 1;
-            while x < pixels.len() && pixels[x] == value {
-                x += 1;
-            }
-            if let Some(i) = value.checked_sub(b'1').filter(|i| *i < 3) {
-                game.native_fill(
-                    batch,
-                    [
-                        at[0] + start as f32,
-                        at[1] + y as f32,
-                        (x - start) as f32,
-                        1.,
-                    ],
-                    colors[i as usize],
-                );
-            }
-        }
-    }
+    draw_icon(draw, at, &rows, colors);
 }
 
 fn action_icon(action: MenuAction) -> ButtonIcon {
     match action {
-        MenuAction::Copy | MenuAction::CopyDestination => ButtonIcon::Copy,
+        MenuAction::Copy
+        | MenuAction::CopyDestination
+        | MenuAction::ShareCoordinates
+        | MenuAction::ShareWaypoint => ButtonIcon::Copy,
         MenuAction::Waypoint => ButtonIcon::Add,
         MenuAction::DeleteWaypoint => ButtonIcon::Delete,
         MenuAction::EditWaypoint => ButtonIcon::Edit,
@@ -2074,6 +2215,35 @@ fn action_icon(action: MenuAction) -> ButtonIcon {
     }
 }
 
+fn button_background(
+    game: &Game<'_>,
+    batch: &mut HudBatch,
+    rect: [f32; 4],
+    enabled: bool,
+    highlighted: bool,
+) {
+    button_background_sdk(
+        &mut super::host::draw::GameDrawContext::new(game, batch),
+        rect,
+        enabled,
+        highlighted,
+    );
+}
+
+fn button_background_sdk(
+    draw: &mut dyn DrawContext,
+    rect: [f32; 4],
+    enabled: bool,
+    highlighted: bool,
+) {
+    let sprite = match (enabled, highlighted) {
+        (false, _) => "gui/sprites/widget/button_disabled",
+        (true, true) => "gui/sprites/widget/button_highlighted",
+        (true, false) => "gui/sprites/widget/button",
+    };
+    draw.gui_nine_slice(sprite, rect, u32::MAX);
+}
+
 fn button(
     game: &Game<'_>,
     batch: &mut HudBatch,
@@ -2083,39 +2253,42 @@ fn button(
     mouse: [f32; 2],
     enabled: bool,
 ) {
-    let color = if !enabled {
-        0xff232a33
-    } else if inside(mouse, rect) {
-        0xff3a4a5c
-    } else {
-        0xff2a3542
-    };
-    game.native_fill(batch, rect, color);
-    let text_color = if enabled { 0xffffff } else { 0x707880 };
-    let icon_width = if matches!(icon, ButtonIcon::Plain) {
-        0.
-    } else if label.is_empty() {
-        8.
-    } else {
-        12.
-    };
-    let label = fit_text(game, label, (rect[2] - icon_width - 6.).max(0.));
-    let x = rect[0] + (rect[2] - game.map_text_width(&label) - icon_width) / 2.;
-    if icon_width > 0. {
-        paint_button_icon(
-            game,
-            batch,
-            icon,
-            [x.round(), (rect[1] + (rect[3] - 8.) / 2.).round()],
-            enabled,
-        );
-    }
-    game.map_text(
-        batch,
+    button_sdk(
+        &mut super::host::draw::GameDrawContext::new(game, batch),
+        icon,
+        rect,
+        label,
+        mouse,
+        enabled,
+    );
+}
+
+fn button_sdk(
+    draw: &mut dyn DrawContext,
+    icon: ButtonIcon,
+    rect: [f32; 4],
+    label: &str,
+    mouse: [f32; 2],
+    enabled: bool,
+) {
+    button_background_sdk(draw, rect, enabled, inside(mouse, rect));
+    let text_color = if enabled { 0xffffffff } else { 0xffa0a0a0 };
+    let icon_width = if label.is_empty() { 8. } else { 12. };
+    let label = fit_text_with(label, (rect[2] - icon_width - 6.).max(0.), |s| {
+        draw.text_width(s)
+    });
+    let x = rect[0] + (rect[2] - draw.text_width(&label) - icon_width) / 2.;
+    paint_button_icon_sdk(
+        draw,
+        icon,
+        [x.round(), (rect[1] + (rect[3] - 8.) / 2.).round()],
+        enabled,
+    );
+    draw.text(
         &label,
         [x + icon_width, rect[1] + (rect[3] - 10.) / 2.],
         text_color,
-        false,
+        true,
     );
 }
 
@@ -2144,12 +2317,12 @@ fn waypoint_row_at(state: &State, width: f32, height: f32, index: usize) -> Opti
 
 /// The clickable 3D-visibility toggle at the right end of a waypoint row.
 fn waypoint_3d_rect(row: [f32; 4]) -> [f32; 4] {
-    [row[0] + row[2] - 24.0, row[1] + 10.0, 20.0, 18.0]
+    [row[0] + row[2] - 30.0, row[1] + 10.0, 26.0, 18.0]
 }
 
 // Shared by drawing and hit testing, including narrow GUI viewports.
-fn waypoint_actions(width: f32, height: f32) -> [[f32; 4]; 3] {
-    let button_width = ((width - 36.0) / 3.0).max(1.0);
+fn waypoint_actions(width: f32, height: f32) -> [[f32; 4]; 4] {
+    let button_width = ((width - 42.0) / 4.0).max(1.0);
     std::array::from_fn(|i| {
         [
             12.0 + i as f32 * (button_width + 6.0),
@@ -2192,10 +2365,16 @@ fn apply_map_focus(state: &mut State, large: bool, selected: Dimension) {
     }
 }
 
-fn draw_waypoints_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
-    game.native_fill(batch, [0.0, 0.0, batch.width, batch.height], 0xa611151b);
-    game.map_text(
-        batch,
+fn draw_waypoints_screen(
+    host: &dyn ClientHost,
+    draw: &mut dyn DrawContext,
+    controller: &runtime::Controller,
+    state: &State,
+    mouse: [f32; 2],
+) {
+    let [width, height] = draw.size();
+    draw.fill([0.0, 0.0, width, height], 0xa611151b);
+    draw.text(
         tr(
             "Waypoints",
             "Вейпоинты",
@@ -2204,15 +2383,13 @@ fn draw_waypoints_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
             "Wegpunkte",
         ),
         [12.0, 8.0],
-        0xffffff,
+        0xffffffff,
         true,
     );
-    let mouse = game.cursor();
-    let create = [batch.width - 260.0, 6.0, 120.0, 18.0];
-    let back = [batch.width - 132.0, 6.0, 120.0, 18.0];
-    button(
-        game,
-        batch,
+    let create = [width - 260.0, 6.0, 120.0, 18.0];
+    let back = [width - 132.0, 6.0, 120.0, 18.0];
+    button_sdk(
+        draw,
         ButtonIcon::Add,
         create,
         tr(
@@ -2225,19 +2402,17 @@ fn draw_waypoints_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
         mouse,
         true,
     );
-    button(
-        game,
-        batch,
+    button_sdk(
+        draw,
         ButtonIcon::Back,
         back,
         tr("Back", "Назад", "Retour", "Volver", "Zurück"),
         mouse,
         true,
     );
-    game.native_fill(batch, [12.0, 28.0, batch.width - 24.0, 1.0], 0xff3a4553);
+    draw.fill([12.0, 28.0, width - 24.0, 1.0], 0xff3a4553);
     if state.waypoints.is_empty() {
-        game.map_text(
-            batch,
+        draw.text(
             tr(
                 "No waypoints yet. Right-click the map or choose “Create here”.",
                 "Вейпоинтов пока нет. ПКМ на карте или «Создать здесь».",
@@ -2246,71 +2421,63 @@ fn draw_waypoints_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
                 "Noch keine Wegpunkte. Rechtsklick auf die Karte oder „Hier erstellen“ wählen.",
             ),
             [16.0, 50.0],
-            0xaaaaaa,
+            0xffaaaaaa,
             true,
         );
     }
     let mut biome_tooltip = None;
     for (index, waypoint) in state.waypoints.iter().enumerate() {
-        let Some(row) = waypoint_row_at(state, batch.width, batch.height, index) else {
+        let Some(row) = waypoint_row_at(state, width, height, index) else {
             continue;
         };
         let selected = state.waypoint_selected == Some(index);
         if selected {
-            game.native_fill(batch, row, 0xff2e4a3a);
+            draw.fill(row, 0xff2e4a3a);
         } else if inside(mouse, row) {
-            game.native_fill(batch, row, 0xff222b35);
+            draw.fill(row, 0xff222b35);
         }
         let letter_x = row[0] + 6.0;
         if waypoint.icon == runtime::WaypointIcon::Skull {
-            draw_skull(game, batch, [letter_x + 4.0, row[1] + 8.0], 10.0);
+            runtime::draw_waypoint_skull([letter_x + 4.0, row[1] + 8.0], 10.0, |rect, color| {
+                draw.fill(rect, color)
+            });
         }
         let letter = waypoint_text(state, index, waypoint);
         if waypoint.icon == runtime::WaypointIcon::Letter {
-            game.map_text(
-                batch,
+            draw.text(
                 &letter,
                 [letter_x, row[1] + 3.0],
                 waypoint_argb(waypoint.color),
                 false,
             );
         }
-        let name_x = letter_x + game.map_text_width(&letter).max(6.0) + 6.0;
-        game.map_text(
-            batch,
-            &waypoint.name,
-            [name_x, row[1] + 3.0],
-            0xffffff,
-            false,
-        );
+        let name_x = letter_x + draw.text_width(&letter).max(6.0) + 6.0;
+        draw.text(&waypoint.name, [name_x, row[1] + 3.0], 0xffffffff, false);
         let biome = waypoint.biome.as_deref();
-        let biome_x = name_x + game.map_text_width(&waypoint.name) + 7.0;
+        let biome_x = name_x + draw.text_width(&waypoint.name) + 7.0;
         let right = row[0] + row[2] - 30.0;
         if biome_x + runtime::BIOME_ICON_SIZE as f32 <= right {
-            biome_icon(game, batch, biome, [biome_x, row[1] + 3.0]);
+            biome_icon_sdk(draw, biome, [biome_x, row[1] + 3.0]);
             if let Some(biome) = biome {
                 let label_x = biome_x + 20.0;
                 if label_x < right {
-                    let label = fit_text(game, &localized_biome(biome), right - label_x);
-                    game.map_text(batch, &label, [label_x, row[1] + 3.0], 0x8fcf86, false);
+                    let label =
+                        fit_text_with(&localized_biome(host, biome), right - label_x, |s| {
+                            draw.text_width(s)
+                        });
+                    draw.text(&label, [label_x, row[1] + 3.0], 0xff8fcf86, false);
                 }
             }
             if inside(mouse, [biome_x, row[1] + 2.0, right - biome_x, 17.0]) {
                 let label = biome.map_or_else(
                     || tr("Biome: —", "биом: —", "Biome : —", "Bioma: —", "Biom: —").to_owned(),
-                    localized_biome,
+                    |biome| localized_biome(host, biome),
                 );
                 biome_tooltip = Some(label);
             }
         }
-        dimension_icon(
-            game,
-            batch,
-            waypoint.dimension,
-            [row[0] + 6.0, row[1] + 22.0],
-        );
-        game.map_text(
-            batch,
+        dimension_icon_sdk(draw, waypoint.dimension, [row[0] + 6.0, row[1] + 22.0]);
+        draw.text(
             &format!(
                 "{}  {} {} {}",
                 waypoint.dimension.label(),
@@ -2319,60 +2486,48 @@ fn draw_waypoints_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
                 waypoint.z
             ),
             [row[0] + 26.0, row[1] + 25.0],
-            0xaaaaaa,
+            0xffaaaaaa,
             false,
         );
         let toggle = waypoint_3d_rect(row);
         let on = waypoint.show_3d;
-        game.native_fill(batch, toggle, if on { 0xff2e7d52 } else { 0xff2a3542 });
-        if inside(mouse, toggle) {
-            game.native_fill(batch, toggle, 0xff3a4a5c);
-        }
-        let label = tr("3D", "3D", "3D", "3D", "3D");
-        paint_button_icon(
-            game,
-            batch,
+        button_background_sdk(draw, toggle, true, on || inside(mouse, toggle));
+        paint_button_icon_sdk(
+            draw,
             ButtonIcon::Toggle,
-            [toggle[0] + 3., toggle[1] + 3.],
+            [toggle[0] + 3., toggle[1] + 5.],
             on,
         );
-        game.map_text(
-            batch,
-            label,
-            [
-                toggle[0] + 6. + (toggle[2] - game.map_text_width(label)) / 2.0,
-                toggle[1] + 3.0,
-            ],
-            if on { 0xffffff } else { 0x707880 },
-            false,
+        draw.text(
+            "3D",
+            [toggle[0] + 12., toggle[1] + 4.],
+            if on { 0xffffffff } else { 0xffa0a0a0 },
+            true,
         );
     }
-    let bottom = batch.height - 42.0;
+    let bottom = height - 42.0;
     let selected = state
         .waypoint_selected
         .and_then(|index| state.waypoints.get(index));
-    let [rename, delete, show] = waypoint_actions(batch.width, batch.height);
-    button(
-        game,
-        batch,
+    let [rename, delete, show, share] = waypoint_actions(width, height);
+    button_sdk(
+        draw,
         ButtonIcon::Edit,
         rename,
         tr("Edit", "Изменить", "Modifier", "Editar", "Bearbeiten"),
         mouse,
         selected.is_some(),
     );
-    button(
-        game,
-        batch,
+    button_sdk(
+        draw,
         ButtonIcon::Delete,
         delete,
         tr("Delete", "Удалить", "Supprimer", "Eliminar", "Löschen"),
         mouse,
         selected.is_some(),
     );
-    button(
-        game,
-        batch,
+    button_sdk(
+        draw,
         ButtonIcon::Move,
         show,
         tr(
@@ -2385,6 +2540,14 @@ fn draw_waypoints_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
         mouse,
         selected.is_some(),
     );
+    button_sdk(
+        draw,
+        ButtonIcon::Copy,
+        share,
+        share_button_label(),
+        mouse,
+        selected.is_some(),
+    );
     let hint = tr(
         "Select a waypoint to see its colour, name, biome and coordinates",
         "Выберите точку, чтобы увидеть её цвет, имя, биом и координаты",
@@ -2392,10 +2555,10 @@ fn draw_waypoints_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
         "Selecciona un marcador para ver su color, nombre, bioma y coordenadas",
         "Wegpunkt auswählen, um Farbe, Namen, Biom und Koordinaten anzuzeigen",
     );
-    game.map_text(batch, hint, [12.0, bottom + 24.0], 0x888f98, true);
-    draw_notice(game, batch, state);
+    draw.text(hint, [12.0, bottom + 24.0], 0xff888f98, true);
+    draw_notice_sdk(draw, controller, state);
     if let Some(label) = biome_tooltip {
-        draw_tooltip(game, batch, &label, mouse);
+        draw_tooltip_sdk(draw, &label, mouse);
     }
 }
 
@@ -2420,16 +2583,6 @@ fn color_swatch_at(rect: [f32; 4], index: usize) -> [f32; 4] {
     ]
 }
 
-fn draw_name_form(game: &Game<'_>, batch: &mut HudBatch, state: &State, form: &NameForm) {
-    match form.background {
-        Mode::Map => draw_map_screen(game, batch, state),
-        Mode::Waypoints => draw_waypoints_screen(game, batch, state),
-        Mode::Name => {}
-        Mode::Caches => draw_cache_screen(game, batch, state),
-    }
-    draw_name_panel(game, batch, form);
-}
-
 fn name_form_buttons(rect: [f32; 4]) -> ([f32; 4], [f32; 4]) {
     let save = [
         rect[0] + rect[2] - 184.0,
@@ -2446,18 +2599,14 @@ fn name_form_buttons(rect: [f32; 4]) -> ([f32; 4], [f32; 4]) {
     (save, cancel)
 }
 
-fn draw_name_panel(game: &Game<'_>, batch: &mut HudBatch, form: &NameForm) {
-    game.native_fill(batch, [0.0, 0.0, batch.width, batch.height], 0x70000000);
-    let rect = name_form_rect(batch.width, batch.height);
-    game.native_fill(batch, rect, 0xf01b2028);
-    game.native_fill(batch, [rect[0], rect[1], rect[2], 1.0], 0xff3a4553);
-    game.native_fill(
-        batch,
-        [rect[0], rect[1] + rect[3] - 1.0, rect[2], 1.0],
-        0xff3a4553,
-    );
-    game.map_text(
-        batch,
+fn draw_name_panel(draw: &mut dyn DrawContext, form: &NameForm, mouse: [f32; 2]) {
+    let [width, height] = draw.size();
+    draw.fill([0.0, 0.0, width, height], 0x70000000);
+    let rect = name_form_rect(width, height);
+    draw.fill(rect, 0xf01b2028);
+    draw.fill([rect[0], rect[1], rect[2], 1.0], 0xff3a4553);
+    draw.fill([rect[0], rect[1] + rect[3] - 1.0, rect[2], 1.0], 0xff3a4553);
+    draw.text(
         if form.rename.is_some() {
             tr(
                 "Edit waypoint",
@@ -2476,63 +2625,52 @@ fn draw_name_panel(game: &Game<'_>, batch: &mut HudBatch, form: &NameForm) {
             )
         },
         [rect[0] + 10.0, rect[1] + 8.0],
-        0xffffff,
+        0xffffffff,
         true,
     );
     let field = [rect[0] + 10.0, rect[1] + 26.0, rect[2] - 20.0, 18.0];
-    game.native_fill(batch, field, 0xff0d1117);
-    game.map_text(
-        batch,
+    draw.fill(field, 0xff0d1117);
+    draw.text(
         &format!("{}_", form.text),
         [field[0] + 4.0, field[1] + 5.0],
-        0xffffff,
+        0xffffffff,
         false,
     );
-    game.map_text(
-        batch,
+    draw.text(
         tr("Colour", "Цвет", "Couleur", "Color", "Farbe"),
         [rect[0] + 10.0, rect[1] + 49.0],
-        0xaaaaaa,
+        0xffaaaaaa,
         false,
     );
     for (index, &color) in runtime::WAYPOINT_COLORS.iter().enumerate() {
-        let swatch = color_swatch_at(rect, index);
-        if form.color == color {
-            game.native_fill(
-                batch,
-                [
-                    swatch[0] - 2.0,
-                    swatch[1] - 2.0,
-                    swatch[2] + 4.0,
-                    swatch[3] + 4.0,
-                ],
-                0xffffffff,
-            );
-        }
-        game.native_fill(batch, swatch, waypoint_argb(color));
+        let [x, y, w, h] = color_swatch_at(rect, index);
+        let swatch = [x, y, w, h];
+        button_background_sdk(
+            draw,
+            swatch,
+            true,
+            form.color == color || inside(mouse, swatch),
+        );
+        draw.fill([x + 4., y + 4., w - 8., h - 8.], waypoint_argb(color));
     }
-    let mouse = game.cursor();
     let (save, cancel) = name_form_buttons(rect);
-    button(
-        game,
-        batch,
+    button_sdk(
+        draw,
         ButtonIcon::Save,
         save,
         tr("Save", "Сохранить", "Enregistrer", "Guardar", "Speichern"),
         mouse,
         true,
     );
-    button(
-        game,
-        batch,
+    button_sdk(
+        draw,
         ButtonIcon::Cancel,
         cancel,
         tr("Cancel", "Отмена", "Annuler", "Cancelar", "Abbrechen"),
         mouse,
         true,
     );
-    game.map_text(
-        batch,
+    draw.text(
         tr(
             "Enter — save, Esc — cancel",
             "Enter — сохранить, Esc — отмена",
@@ -2541,17 +2679,26 @@ fn draw_name_panel(game: &Game<'_>, batch: &mut HudBatch, form: &NameForm) {
             "Eingabe — speichern, Esc — abbrechen",
         ),
         [rect[0] + 10.0, rect[1] + 86.0],
-        0x888f98,
+        0xff888f98,
         false,
     );
 }
 
 fn draw_tooltip(game: &Game<'_>, batch: &mut HudBatch, text: &str, at: [f32; 2]) {
-    let width = game.map_text_width(text);
-    let x = (at[0] + 10.0).min(batch.width - width - 10.0).max(4.0);
+    draw_tooltip_sdk(
+        &mut super::host::draw::GameDrawContext::new(game, batch),
+        text,
+        at,
+    );
+}
+
+fn draw_tooltip_sdk(draw: &mut dyn DrawContext, text: &str, at: [f32; 2]) {
+    let [width, _] = draw.size();
+    let text_width = draw.text_width(text);
+    let x = (at[0] + 10.0).min(width - text_width - 10.0).max(4.0);
     let y = (at[1] - 18.0).max(4.0);
-    game.native_fill(batch, [x - 4.0, y - 3.0, width + 8.0, 13.0], 0xf01b2028);
-    game.map_text(batch, text, [x, y], 0xffffd24a, true);
+    draw.fill([x - 4.0, y - 3.0, text_width + 8.0, 13.0], 0xf01b2028);
+    draw.text(text, [x, y], 0xffffd24a, true);
 }
 
 // Hit-test the full short label of the waypoint under the map pointer.
@@ -2573,7 +2720,7 @@ fn waypoint_at_pointer<'a>(
 }
 
 fn waypoint_hit<'a>(
-    game: &Game<'_>,
+    host: &dyn ClientHost,
     points: &'a [Waypoint],
     labels: &[String],
     view: &View,
@@ -2593,7 +2740,7 @@ fn waypoint_hit<'a>(
             let radius = if waypoint.icon == runtime::WaypointIcon::Letter {
                 labels
                     .get(index)
-                    .map_or(7., |label| (game.map_text_width(label) + 4.).max(14.) / 2.)
+                    .map_or(7., |label| (sdk_text_width(host, label) + 4.).max(14.) / 2.)
             } else {
                 7.
             };
@@ -2983,198 +3130,6 @@ fn draw_line(
     }
 }
 
-fn project(camera: &mod_api::Camera, world: [f64; 3], size: [f32; 2]) -> Option<[f32; 2]> {
-    let relative = [
-        (world[0] - camera.position[0]) as f32,
-        (world[1] - camera.position[1]) as f32,
-        (world[2] - camera.position[2]) as f32,
-        1.0,
-    ];
-    let transform = |matrix: [f32; 16], vector: [f32; 4]| {
-        [
-            matrix[0] * vector[0]
-                + matrix[4] * vector[1]
-                + matrix[8] * vector[2]
-                + matrix[12] * vector[3],
-            matrix[1] * vector[0]
-                + matrix[5] * vector[1]
-                + matrix[9] * vector[2]
-                + matrix[13] * vector[3],
-            matrix[2] * vector[0]
-                + matrix[6] * vector[1]
-                + matrix[10] * vector[2]
-                + matrix[14] * vector[3],
-            matrix[3] * vector[0]
-                + matrix[7] * vector[1]
-                + matrix[11] * vector[2]
-                + matrix[15] * vector[3],
-        ]
-    };
-    let view = transform(camera.view, relative);
-    let clip = transform(camera.projection, view);
-    if clip[3] <= camera.near {
-        return None;
-    }
-    let x = clip[0] / clip[3];
-    let y = clip[1] / clip[3];
-    Some([(x * 0.5 + 0.5) * size[0], (1.0 - (y * 0.5 + 0.5)) * size[1]])
-}
-
-/// The exact camera the game uses this frame, rebuilt from its own view state.
-/// `native_camera` only returns a frame when a trait mod (`mod_api::mods`) is
-/// registered; this injection-based mod has none, so it reads the same camera
-/// position, rotation and field of view (including FOV/zoom changes) directly.
-fn world_camera(
-    game: &Game<'_>,
-    player: &crate::game::native_hooks::NativePlayer,
-    size: [f32; 2],
-) -> mod_api::Camera {
-    let partial = game.clock.camera_fraction() as f32;
-    let position = game.view.position;
-    let yaw = game.view.y_rot;
-    let pitch = game.view.x_rot;
-    let fov = game.fov_degrees(partial, position);
-    mod_api::Camera {
-        position,
-        eye_height: game.view.eye_height,
-        partial_tick: partial,
-        yaw,
-        pitch,
-        fov_degrees: fov,
-        near: 0.05,
-        far: 2048.0,
-        // Match `Game::render` exactly: the bob and spin matrices go into the
-        // view, so markers stay glued to the world instead of drifting as the
-        // camera sways.
-        view: (game.bob_matrix(partial)
-            * game.spinning_matrix(partial)
-            * horizon_client::camera::view_matrix(yaw, pitch))
-        .to_cols_array(),
-        projection: horizon_client::camera::perspective(fov, size[0], size[1], 2048.0, 0.05, true),
-        dimension: player.dimension.to_owned(),
-    }
-}
-
-fn waypoint_label_left(x: f32, marker_width: f32, text_width: f32, viewport_width: f32) -> f32 {
-    let gap = marker_width / 2. + 4.;
-    if x + text_width + gap + 3. > viewport_width {
-        x - text_width - gap
-    } else {
-        x + gap
-    }
-}
-
-fn draw_world_waypoints(
-    game: &Game<'_>,
-    batch: &mut HudBatch,
-    state: &State,
-    settings: &runtime::minimap::Settings,
-) {
-    if !settings.world_waypoints {
-        return;
-    }
-    let Some(player) = game.native_player() else {
-        return;
-    };
-    let camera = world_camera(game, &player, [batch.width, batch.height]);
-    let dimension = Dimension::from_id(player.dimension);
-    let style = settings.world_waypoint_style;
-    // In the 3D view the pointer is the crosshair at the screen centre: a label
-    // is "hovered" when its marker sits under it. The radius is forgiving so a
-    // marker just off the crosshair still counts.
-    let crosshair = [batch.width / 2.0, batch.height / 2.0];
-    const HOVER_RADIUS: f32 = 24.0;
-    for (index, waypoint) in state.waypoints.iter().enumerate() {
-        if !waypoint.show_3d || waypoint.dimension != dimension {
-            continue;
-        }
-        let world = [
-            f64::from(waypoint.x) + 0.5,
-            f64::from(waypoint.y) + 1.5,
-            f64::from(waypoint.z) + 0.5,
-        ];
-        let Some([x, y]) = project(&camera, world, [batch.width, batch.height]) else {
-            continue;
-        };
-        if x < -8.0 || y < -8.0 || x > batch.width + 8.0 || y > batch.height + 8.0 {
-            continue;
-        }
-        let letter = waypoint_text(state, index, waypoint);
-        let width = if waypoint.icon == runtime::WaypointIcon::Letter {
-            (game.map_text_width(&letter) + 4.).max(10.)
-        } else {
-            10.
-        };
-        game.native_fill(
-            batch,
-            [x - width / 2. - 1., y - 6.0, width + 2., 12.0],
-            0xff101010,
-        );
-        game.native_fill(
-            batch,
-            [x - width / 2., y - 5.0, width, 10.0],
-            waypoint_argb(waypoint.color),
-        );
-        if waypoint.icon == runtime::WaypointIcon::Skull {
-            draw_skull(game, batch, [x, y], 9.5);
-        } else {
-            game.map_text(
-                batch,
-                &letter,
-                [x - game.map_text_width(&letter) / 2.0, y - 4.0],
-                0xff201800,
-                false,
-            );
-        }
-        // The coloured marker is always drawn; the label below it depends on the
-        // selected style. Distance changes each frame, so it is only composed
-        // when the style asks for it and, with "labels only on hover", when the
-        // crosshair is over the marker.
-        let hovered =
-            (x - crosshair[0]).abs() <= HOVER_RADIUS && (y - crosshair[1]).abs() <= HOVER_RADIUS;
-        let label = if !settings.labels_on_hover || hovered {
-            match style {
-                runtime::minimap::WorldMarkerStyle::Letter => None,
-                runtime::minimap::WorldMarkerStyle::LetterDistance
-                | runtime::minimap::WorldMarkerStyle::NameDistance => {
-                    let dx = f64::from(waypoint.x) + 0.5 - player.x;
-                    let dy = f64::from(waypoint.y) + 1.5 - player.y;
-                    let dz = f64::from(waypoint.z) + 0.5 - player.z;
-                    let distance = (dx * dx + dy * dy + dz * dz).sqrt().round() as i64;
-                    match style {
-                        runtime::minimap::WorldMarkerStyle::NameDistance => Some(format!(
-                            "{}  {} {}",
-                            waypoint.name,
-                            distance,
-                            tr("m", "м", "m", "m", "m")
-                        )),
-                        _ => Some(format!("{distance} {}", tr("m", "м", "m", "m", "m"))),
-                    }
-                }
-            }
-        } else {
-            None
-        };
-        if let Some(label) = label {
-            let marker_width = width;
-            let width = game.map_text_width(&label);
-            let label_x = waypoint_label_left(x, marker_width, width, batch.width);
-            let label_y = y - 4.0;
-            game.native_fill(
-                batch,
-                [label_x - 3.0, label_y - 2.0, width + 6.0, 11.0],
-                0xd010151d,
-            );
-            let label_color = if waypoint.icon == runtime::WaypointIcon::Skull {
-                0xffe9e6dc
-            } else {
-                waypoint_argb(waypoint.color)
-            };
-            game.map_text(batch, &label, [label_x, label_y], label_color, true);
-        }
-    }
-}
-
 fn large_camera_view(
     session: u64,
     dimension: Dimension,
@@ -3224,16 +3179,8 @@ fn complete_map_view(desired: View, prepared: &View) -> View {
     desired
 }
 
-fn waypoint_identity(identity: &super::minimap_compat::ClientState) -> Option<String> {
-    use super::minimap_compat::WorldId as NativeWorldId;
-    match identity.world.as_ref()? {
-        NativeWorldId::Singleplayer(folder) => runtime::waypoint_world(true, folder),
-        NativeWorldId::Server(address) => runtime::waypoint_world(false, address),
-    }
-}
-
-/// Hears the server's death screen packet. The player has not respawned yet,
-/// so their current block position is the place they died.
+// The SDK covers remote chunk arrivals and ordinary death waypoints.
+// Keep integrated-world arrivals and legacy friend-world keys here.
 pub(super) fn client_packet(
     game: &mut Game<'_>,
     packet: &horizon_protocol::packets::play::Clientbound,
@@ -3243,23 +3190,23 @@ pub(super) fn client_packet(
         return;
     }
     match packet {
-        // The chunk is handled by the game after this hook, so sampling waits
-        // for the next frame instead of reading a chunk that is still absent.
-        Clientbound::LevelChunkWithLight(chunk) => {
-            state().biome_chunks.insert((chunk.x, chunk.z));
+        Clientbound::LevelChunkWithLight(chunk) if game.integrated.is_some() => {
+            if let Some(player) = game.native_player() {
+                ::minimap_worldmap_waypoints_reworked::note_client_chunk(
+                    player.dimension,
+                    [chunk.x, chunk.z],
+                );
+            }
         }
         Clientbound::PlayerCombatKill(_) => {
+            let Some(world) = super::minimap_compat::legacy_friend_world(game) else {
+                return;
+            };
             let controller = runtime::initialize(game.native_data_dir(runtime::MOD_ID));
             if !controller.settings().death_waypoints {
                 return;
             }
             let Some(player) = game.native_player() else {
-                return;
-            };
-            let Some(identity) = game.map_client_state() else {
-                return;
-            };
-            let Some(world) = waypoint_identity(&identity) else {
                 return;
             };
             let dimension = Dimension::from_id(player.dimension);
@@ -3271,7 +3218,7 @@ pub(super) fn client_packet(
                 player.y.floor() as i32,
                 player.z.floor() as i32,
             ];
-            let biome = known_biome(game, dimension, at);
+            let biome = biome_at(game, dimension, at);
             controller.add_death_waypoint(&world, dimension, at[0], at[1], at[2], biome.as_deref());
         }
         _ => {}
@@ -3291,7 +3238,272 @@ fn apply_sdk_lifecycle(game: &Game<'_>) {
     }
 }
 
+#[derive(Clone)]
+struct SavedMapStyle {
+    resources: Arc<super::Resources>,
+    registry: &'static horizon_world::registry::BlockRegistry,
+    biomes: Arc<horizon_client::biome::Biomes>,
+    palette: Option<SurfacePalette>,
+    blend_radius: i32,
+}
+
+impl SavedMapStyle {
+    fn from_game(game: &Game<'_>, state: &State) -> Self {
+        Self {
+            resources: game.res.clone(),
+            registry: game.pack.assets.registry,
+            biomes: game
+                .world_biomes
+                .as_ref()
+                .unwrap_or_else(|| game.res.biomes())
+                .clone(),
+            palette: state.palette.ready.clone(),
+            blend_radius: state.palette.blend_radius,
+        }
+    }
+
+    fn for_saved_world(game: &Game<'_>, state: &State) -> Self {
+        Self {
+            biomes: game.res.biomes().clone(),
+            ..Self::from_game(game, state)
+        }
+    }
+
+    fn sample(
+        &self,
+        snapshot: &super::minimap_compat::Snapshot,
+        pos: [i32; 2],
+        layer: Layer,
+        tints: SurfaceTints,
+    ) -> maps::Tile {
+        let book = self.resources.facts();
+        let minimum = snapshot.height().start;
+        let mut names = BTreeMap::<u16, Arc<str>>::new();
+        maps::sample_with_biomes(
+            |x, y, z| {
+                let id = snapshot.block([x, y, z]);
+                let air = book.is_air(id);
+                let Some(state) = book.states.get(id.0 as usize) else {
+                    return maps::Block {
+                        air,
+                        ..maps::Block::default()
+                    };
+                };
+                let hidden = maps::hidden_ground_cover(&state.name, &state.classes);
+                let portal = match state.name.as_ref() {
+                    "minecraft:nether_portal" => Some(Portal::Nether),
+                    "minecraft:end_portal" => Some(Portal::End),
+                    "minecraft:end_gateway" => Some(Portal::Gateway),
+                    _ => None,
+                };
+                if air || hidden {
+                    return maps::Block {
+                        air,
+                        hidden,
+                        ..maps::Block::default()
+                    };
+                }
+                if let Some(kind) = portal {
+                    let (rgb, alpha) = portal_tint(kind);
+                    return maps::Block {
+                        rgb,
+                        air,
+                        alpha,
+                        portal: Some(kind),
+                        ..maps::Block::default()
+                    };
+                }
+                let aquatic = maps::is_aquatic_plant(&state.name);
+                let water = aquatic || matches!(state.fluid, horizon_client::blocks::Fluid::Water);
+                let fluid = !matches!(state.fluid, horizon_client::blocks::Fluid::None);
+                let invisible = matches!(
+                    state.render_shape,
+                    horizon_client::blocks::RenderShape::Invisible
+                );
+                if invisible && !fluid && !aquatic {
+                    // Barriers, light blocks, moving pistons and
+                    // other render-invisible blocks leave no pixel.
+                    return maps::Block {
+                        air,
+                        hidden: true,
+                        ..maps::Block::default()
+                    };
+                }
+                let base = horizon_client::blocks::MAP_COLORS
+                    .get(state.map_color as usize)
+                    .copied()
+                    .unwrap_or(0);
+                let tint = |tint| {
+                    blend_biome_tint(&self.biomes, [x, z], self.blend_radius, tint, |wx, wz| {
+                        snapshot.biome([wx, y, wz]).map(|biome| biome.0)
+                    })
+                };
+                let texture = texture_color(self.palette.as_ref(), id.0);
+                let live = tints[(z.rem_euclid(16) * 16 + x.rem_euclid(16)) as usize]
+                    .filter(|(surface_y, _)| *surface_y == y)
+                    .map(|(_, rgb)| rgb);
+                let plant =
+                    aquatic.then(|| surface_rgb(&state.name, base, texture, false, live, tint));
+                let rgb = if aquatic {
+                    tint(TintSource::Water).unwrap_or(0x3f76e4)
+                } else {
+                    surface_rgb(&state.name, base, texture, water, live, tint)
+                };
+                let glass = state.classes.iter().any(|class| {
+                    class.as_ref() == "TransparentBlock" || class.as_ref() == "HalfTransparentBlock"
+                }) || state.name.contains("glass");
+                let soft = matches!(
+                    state.name.as_ref(),
+                    "minecraft:scaffolding" | "minecraft:cobweb"
+                );
+                let (rgb, alpha) = if water {
+                    (if rgb == 0 { 0x3f76e4 } else { rgb }, 120)
+                } else if glass {
+                    let tint = if rgb == 0 {
+                        dye_color(state.name.as_ref()).unwrap_or(0xbfd8e6)
+                    } else {
+                        rgb
+                    };
+                    let alpha = match state.name.as_ref() {
+                        "minecraft:tinted_glass" => 190,
+                        "minecraft:ice" | "minecraft:blue_ice" | "minecraft:frosted_ice" => 130,
+                        _ if state.name.contains("glass_pane") => 80,
+                        _ => 96,
+                    };
+                    (tint, alpha)
+                } else if soft {
+                    (if rgb == 0 { 0xbfb8a8 } else { rgb }, 90)
+                } else {
+                    (rgb, 0)
+                };
+                maps::Block {
+                    rgb,
+                    air,
+                    alpha,
+                    hidden: false,
+                    water,
+                    aquatic: plant,
+                    portal: None,
+                }
+            },
+            |x, z| snapshot.section_top([x, z]),
+            pos,
+            minimum,
+            layer,
+            |at| {
+                let id = snapshot.biome(at)?.0;
+                let info = self.biomes.list.get(id as usize)?;
+                Some(
+                    names
+                        .entry(id)
+                        .or_insert_with(|| Arc::from(info.name.as_str()))
+                        .clone(),
+                )
+            },
+        )
+    }
+}
+
+fn local_save_root(world: &str) -> Option<std::path::PathBuf> {
+    use std::path::{Component, Path};
+    let name = world.strip_prefix("save:")?;
+    let mut parts = Path::new(name).components();
+    if name.contains('\\')
+        || !matches!(parts.next(), Some(Component::Normal(_)))
+        || parts.next().is_some()
+    {
+        return None;
+    }
+    Some(Game::game_dir().join("saves").join(name))
+}
+
+fn saved_tile_source(
+    world: &str,
+    style: Arc<Mutex<SavedMapStyle>>,
+) -> Option<maps::SavedTileSource> {
+    let root = local_save_root(world)?;
+    let palette = style.clone();
+    let read = move |dimension: Dimension, layer, [x, z]: [i32; 2]| {
+        use horizon_core::{
+            nbt::{Limits, Tag},
+            position::ChunkPos,
+        };
+        use horizon_world::{DATA_VERSION, region::RegionFile};
+        // Reuse only full, compatible vanilla-shaped saves. Cached samples
+        // remain available for custom saves and unmigrated region layouts.
+        if !std::fs::symlink_metadata(&root).ok()?.is_dir() {
+            return None;
+        }
+        match std::fs::read_dir(root.join("datapacks")) {
+            Ok(mut entries) => {
+                if entries.next().is_some() {
+                    return None;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return None,
+        }
+        let height = match dimension {
+            Dimension::Overworld => -64..320,
+            Dimension::Nether | Dimension::End => 0..256,
+            Dimension::Player => return None,
+        };
+        let path = horizon_client::save::dimension_dir(&root, dimension.id())
+            .join("region")
+            .join(format!("r.{}.{}.mca", x.div_euclid(32), z.div_euclid(32)));
+        let before = std::fs::metadata(&path).ok()?;
+        let root = RegionFile::open(&path)
+            .ok()?
+            .read(ChunkPos::new(x, z))
+            .ok()??
+            .nbt(Limits::default())
+            .ok()?;
+        let after = std::fs::metadata(&path).ok()?;
+        if before.len() != after.len()
+            || before.modified().ok()? != after.modified().ok()?
+            || root.tag.get("DataVersion") != Some(&Tag::Int(DATA_VERSION))
+            || !matches!(root.tag.get("Status"), Some(Tag::String(status)) if matches!(status.to_string_lossy().as_ref(), "minecraft:full" | "full"))
+        {
+            return None;
+        }
+        let style = style.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let chunk = horizon_client::save::decode_with(
+            &root,
+            style.registry,
+            &style.biomes,
+            None,
+            horizon_client::chunk::ColumnLayout::of_level(height.start, height.end - height.start),
+        )?;
+        if [chunk.x, chunk.z] != [x, z] {
+            return None;
+        }
+        let air = style.registry.default_state("minecraft:air")?;
+        let snapshot = super::minimap_compat::Snapshot::saved(chunk, height, air);
+        Some(style.sample(&snapshot, [x, z], layer, [None; 256]))
+    };
+    Some(maps::SavedTileSource::new(read, move || {
+        palette
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .palette
+            .is_some()
+    }))
+}
+
+pub(super) fn install_sdk_screen_frontend() {
+    use ::minimap_worldmap_waypoints_reworked as entry;
+    entry::install_screen_frontend(entry::ScreenFrontend {
+        draw: draw_sdk_screen,
+        press: sdk_press,
+        drag,
+        scroll,
+        key: screen_key,
+        character: screen_char,
+    });
+}
+
 pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
+    install_sdk_screen_frontend();
     let _timing = runtime::profiling::measure("client-frame");
     apply_sdk_lifecycle(game);
     if !game.native_window() {
@@ -3310,21 +3522,13 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
     let Some(identity) = game.map_client_state() else {
         return;
     };
-    let (copy, command) = {
-        let mut state = state();
-        (state.pending_copy.take(), state.pending_command.take())
-    };
-    if let Some(text) = copy {
-        use horizon_client::clipboard::Clipboard;
-        game.clipboard.set(&text);
-    }
+    let command = state().pending_command.take();
     if let Some(command) = command {
         game.click_command(&command);
     }
     let mut state = state();
-    let sprites_version = game.block_sprites_version();
-    if state.leaves.as_ref().map(|(version, _)| *version) != Some(sprites_version) {
-        state.leaves = Some((sprites_version, Arc::new(build_leaf_palette(game))));
+    if let Some(message) = sharing::take_result() {
+        state.notice = Some((message, Instant::now()));
     }
     if state.close {
         state.close = false;
@@ -3333,7 +3537,7 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
     }
     if game.mod_screen() != Some(runtime::MOD_ID) {
         state.caches.preview = None;
-        runtime::set_text_input(false);
+        close_share(&mut state);
         if state.mode == Mode::Name {
             state.set_mode(Mode::Map);
             state.name_form = None;
@@ -3355,16 +3559,26 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
         }
     }
     state.portals = controller.maps.portals();
-    let world = waypoint_identity(&identity).unwrap_or_default();
+    let world = identity.world.unwrap_or_default();
+    sharing::update_world(&world);
     if state.world != world {
         let next = state.session + 1;
         *state = State {
             world,
             session: next,
+            palette: std::mem::take(&mut state.palette),
             ..State::default()
         };
         runtime::set_waypoint_background_transparent(false);
         controller.maps.reset(next);
+    }
+    if state.saved_style.is_none() {
+        let style = Arc::new(Mutex::new(SavedMapStyle::for_saved_world(game, &state)));
+        controller.maps.set_saved_source(
+            state.session,
+            saved_tile_source(&state.world, style.clone()),
+        );
+        state.saved_style = Some(style);
     }
     update_cache_ui(game, &mut state);
     state.waypoints = controller.waypoints(&state.world);
@@ -3456,189 +3670,7 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
     let dt = elapsed.as_secs_f64();
     state.camera.advance(dt);
     state.marker = maps::follow_point(state.marker, position, dt);
-    state.lod_elapsed += dt;
-    if state.lod_elapsed >= 0.05 {
-        state.lod_elapsed = 0.0;
-        if let Some(lod) = game.lod.as_ref() {
-            let _timing = runtime::profiling::measure("lod-snapshot-pick");
-            state
-                .lod_sources
-                .retain(|_, (source, _)| source.strong_count() != 0);
-            let known = known_lod_sources(&state, dimension);
-            let span = controller
-                .maps
-                .requested()
-                .filter(|v| v.dimension == dimension)
-                .map_or([256.; 2], |v| v.span);
-            let focus = if selected == dimension {
-                state.camera.target
-            } else {
-                [player.x, player.z]
-            };
-            for (key, columns) in super::minimap_lod_adapter::snapshots(lod, &known, focus, span, 8)
-            {
-                let source = Arc::downgrade(&columns);
-                let biome_palette = game
-                    .world_biomes
-                    .as_ref()
-                    .unwrap_or_else(|| game.res.biomes())
-                    .clone();
-                let leaves = state.leaves.as_ref().map(|(_, leaves)| Arc::clone(leaves));
-                let resources = Arc::clone(&game.res);
-                let key = maps::LodKey {
-                    x: key.x,
-                    z: key.z,
-                    level: key.level,
-                };
-                let accepted =
-                    controller
-                        .maps
-                        .submit_lod(state.session, dimension, key, move || {
-                            let mut biome_names = BTreeMap::<u16, Arc<str>>::new();
-                            let book = resources.facts();
-                            let [origin_x, origin_z, size, _] = key.bounds();
-                            let stride = size / 16;
-                            let biome_at = |wx: i32, wz: i32| -> Option<u16> {
-                                let dx = i64::from(wx) - origin_x;
-                                let dz = i64::from(wz) - origin_z;
-                                if dx < 0 || dz < 0 || dx >= size || dz >= size {
-                                    return None;
-                                }
-                                let cell = ((dz / stride) * 16 + (dx / stride)) as usize;
-                                columns.get(cell)?.surface.map(|surface| surface.biome)
-                            };
-                            let color = |id: horizon_world::registry::BlockStateId,
-                                         at: [i32; 2]| {
-                                let state = book.states.get(id.0 as usize)?;
-                                if book.is_air(id) {
-                                    return None;
-                                }
-                                let base = plant_color(state.name.as_ref()).unwrap_or_else(|| {
-                                    horizon_client::blocks::MAP_COLORS
-                                        .get(state.map_color as usize)
-                                        .copied()
-                                        .unwrap_or(0)
-                                });
-                                let leaf = leaves
-                                    .as_ref()
-                                    .and_then(|leaves| leaves.states.get(&id.0))
-                                    .copied();
-                                let water =
-                                    matches!(state.fluid, horizon_client::blocks::Fluid::Water);
-                                let needs_grass = leaf
-                                    .is_some_and(|leaf| leaf.tint == LeafTint::Grass)
-                                    || maps::needs_grass_tint(state.name.as_ref());
-                                let needs_foliage = leaf
-                                    .is_some_and(|leaf| leaf.tint == LeafTint::Foliage)
-                                    || maps::needs_foliage_tint(state.name.as_ref());
-                                let blend = blend_biome_tints(
-                                    &biome_palette,
-                                    at,
-                                    BIOME_BLEND_RADIUS,
-                                    BIOME_BLEND_STEP,
-                                    needs_grass,
-                                    needs_foliage,
-                                    water,
-                                    |wx, wz| biome_at(wx, wz),
-                                );
-                                let rgb = if water {
-                                    blend
-                                        .water
-                                        .unwrap_or_else(|| if base == 0 { 0x3f76e4 } else { base })
-                                } else {
-                                    leaf.and_then(|leaf| leaf.map_color(blend.grass, blend.foliage))
-                                        .unwrap_or_else(|| {
-                                            plant_color(state.name.as_ref()).unwrap_or_else(|| {
-                                                maps::block_map_color(
-                                                    state.name.as_ref(),
-                                                    base,
-                                                    blend.grass,
-                                                    blend.foliage,
-                                                )
-                                            })
-                                        })
-                                };
-                                Some(rgb)
-                            };
-                            let mut tile = maps::Tile {
-                                pixels: vec![0; 1024],
-                                biomes: vec![None; 256],
-                                ..maps::Tile::default()
-                            };
-                            for (i, column) in columns.iter().enumerate() {
-                                let Some(surface) = column.surface else {
-                                    continue;
-                                };
-                                let at = [
-                                    (origin_x + (i as i64 % 16) * stride + stride / 2) as i32,
-                                    (origin_z + (i as i64 / 16) * stride + stride / 2) as i32,
-                                ];
-                                let height = surface
-                                    .water
-                                    .map_or(surface.height, |(h, _)| h)
-                                    .saturating_sub(1);
-                                let snows = dimension == Dimension::Overworld
-                                    && biome_palette.list.get(surface.biome as usize).is_some_and(
-                                        |b| b.snows_at(at[0], height, at[1]) == Some(true),
-                                    );
-                                let snow = leaves.as_ref().map_or(0xffffff, |p| p.snow);
-                                let ice = leaves.as_ref().map_or(0xa0a0ff, |p| p.ice);
-                                let base = color(surface.state, at);
-                                let rgb = if let Some((height, fluid)) = surface.water {
-                                    let Some(fluid_color) = color(fluid, at) else {
-                                        continue;
-                                    };
-                                    if book.states.get(fluid.0 as usize).is_some_and(|s| {
-                                        matches!(s.fluid, horizon_client::blocks::Fluid::Water)
-                                    }) {
-                                        maps::lod_water_color(
-                                            base,
-                                            fluid_color,
-                                            height.saturating_sub(surface.height).max(0) as u32,
-                                            snows,
-                                            ice,
-                                        )
-                                    } else {
-                                        fluid_color
-                                    }
-                                } else {
-                                    let Some(base) = base else {
-                                        continue;
-                                    };
-                                    let name = book
-                                        .states
-                                        .get(surface.state.0 as usize)
-                                        .map_or("", |s| s.name.as_ref());
-                                    maps::lod_snow_color(name, base, snow, snows)
-                                };
-                                if let Some(info) = biome_palette.list.get(surface.biome as usize) {
-                                    let name = biome_names
-                                        .entry(surface.biome)
-                                        .or_insert_with(|| Arc::from(info.name.as_str()));
-                                    tile.biomes[i] = Some(name.clone());
-                                }
-                                tile.heights[i] = surface
-                                    .water
-                                    .map(|(height, _)| height)
-                                    .unwrap_or(surface.height)
-                                    .saturating_sub(1);
-                                tile.pixels[i * 4..i * 4 + 4].copy_from_slice(&[
-                                    (rgb >> 16) as u8,
-                                    (rgb >> 8) as u8,
-                                    rgb as u8,
-                                    255,
-                                ]);
-                            }
-                            tile
-                        });
-                if accepted {
-                    state
-                        .lod_sources
-                        .insert((dimension, key), (source, Instant::now()));
-                }
-            }
-        }
-    }
+    update_surface_tints(game, &controller.maps, &mut state, layer);
     state.elapsed += dt;
     if state.elapsed >= 0.05 {
         state.elapsed = 0.0;
@@ -3646,7 +3678,7 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
         // only refreshed when its chunk arrives; an unknown one is retried
         // until the chunk is loaded. Only a change reaches the settings
         // worker, so an unchanged sample writes nothing.
-        let arrived = std::mem::take(&mut state.biome_chunks);
+        let arrived = ::minimap_worldmap_waypoints_reworked::take_client_chunks(dimension);
         for index in 0..state.waypoints.len() {
             let (world, dimension, x, y, z, current) = {
                 let waypoint = &state.waypoints[index];
@@ -3662,7 +3694,7 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
             if current.is_some() && !arrived.contains(&(x.div_euclid(16), z.div_euclid(16))) {
                 continue;
             }
-            let Some(biome) = known_biome(game, dimension, [x, y, z]) else {
+            let Some(biome) = biome_at(game, dimension, [x, y, z]) else {
                 continue;
             };
             if current.as_deref() == Some(biome.as_str()) {
@@ -3752,13 +3784,29 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
             let visible = requested
                 .as_ref()
                 .is_some_and(|v| v.demands(dimension, layer, [pos.0, pos.1]));
-            if state.seen.get(&pos).is_some_and(|(old, old_layer, sent)| {
-                Weak::ptr_eq(old, &weak)
-                    && *old_layer == layer
-                    && (!visible
-                        || sent.elapsed() < Duration::from_millis(500)
-                        || controller.maps.contains(dimension, layer, [pos.0, pos.1]))
-            }) {
+            let collect_tints = visible
+                && layer == Layer::Surface
+                && state.palette.ready.is_some()
+                && state.tint_tiles.len() < 4;
+            if state
+                .seen
+                .get(&pos)
+                .is_some_and(|(old, old_layer, sent, tinted)| {
+                    Weak::ptr_eq(old, &weak)
+                        && *old_layer == layer
+                        && (!collect_tints || *tinted)
+                        && (!visible
+                            || sent.elapsed() < Duration::from_millis(500)
+                            || controller.maps.contains(dimension, layer, [pos.0, pos.1]))
+                })
+            {
+                continue;
+            }
+            if state
+                .tint_tiles
+                .iter()
+                .any(|tile| tile.dimension == dimension && tile.chunk == pos)
+            {
                 continue;
             }
             attempted += 1;
@@ -3769,185 +3817,240 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
             let Ok(snapshot) = snapshot else {
                 continue;
             };
-            let resources = Arc::clone(&game.res);
-            let biome_palette = game
-                .world_biomes
-                .as_ref()
-                .unwrap_or_else(|| game.res.biomes())
-                .clone();
-            let leaves = state.leaves.as_ref().map(|(_, leaves)| Arc::clone(leaves));
-            let accepted = controller.maps.submit(
-                state.session,
-                dimension,
-                layer,
-                [pos.0, pos.1],
-                move || {
-                    let book = resources.facts();
-                    let minimum = snapshot.height().start;
-                    let mut names = BTreeMap::<u16, Arc<str>>::new();
-                    maps::sample_with_biomes(
-                        |x, y, z| {
-                            let id = snapshot.block([x, y, z]);
-                            let air = book.is_air(id);
-                            let Some(state) = book.states.get(id.0 as usize) else {
-                                return maps::Block {
-                                    rgb: 0,
-                                    air,
-                                    alpha: 0,
-                                    hidden: false,
-                                    water: false,
-                                    portal: None,
-                                };
-                            };
-                            let hidden = hidden_cover(state.classes.as_ref(), state.name.as_ref());
-                            let portal = match state.name.as_ref() {
-                                "minecraft:nether_portal" => Some(Portal::Nether),
-                                "minecraft:end_portal" => Some(Portal::End),
-                                "minecraft:end_gateway" => Some(Portal::Gateway),
-                                _ => None,
-                            };
-                            if air || hidden {
-                                return maps::Block {
-                                    rgb: 0,
-                                    air,
-                                    alpha: 0,
-                                    hidden,
-                                    water: false,
-                                    portal: None,
-                                };
+            let style = SavedMapStyle::from_game(game, &state);
+            let snapshot = Arc::new(snapshot);
+            let sample_snapshot = snapshot.clone();
+            let sample = move |tints: SurfaceTints| {
+                style.sample(&sample_snapshot, [pos.0, pos.1], layer, tints)
+            };
+            if !collect_tints {
+                if !controller.maps.submit(
+                    state.session,
+                    dimension,
+                    layer,
+                    [pos.0, pos.1],
+                    move || sample([None; 256]),
+                ) {
+                    break;
+                }
+                state.seen.insert(pos, (weak, layer, Instant::now(), false));
+            } else {
+                let palette_revision = state.palette.sample_revision;
+                state.tint_tiles.push_back(TintTile {
+                    chunk: pos,
+                    dimension,
+                    palette_revision,
+                    source: weak,
+                    snapshot,
+                    next_column: 0,
+                    queries: Vec::new().into_iter(),
+                    tints: [None; 256],
+                    sample: Arc::new(sample),
+                });
+            }
+            sent += 1;
+            if sent == 4 {
+                break;
+            }
+        }
+    }
+    update_surface_palette(game, &mut state);
+    if let Some(style) = &state.saved_style {
+        *style.lock().unwrap_or_else(|e| e.into_inner()) =
+            SavedMapStyle::for_saved_world(game, &state);
+    }
+    state.lod_elapsed += dt;
+    let lod_slots = controller.maps.lod_slots();
+    if state.lod_elapsed >= 0.05 && lod_slots != 0 {
+        state.lod_elapsed = 0.0;
+        if let Some(lod) = game.lod.as_ref() {
+            let _timing = runtime::profiling::measure("lod-snapshot-pick");
+            state
+                .lod_sources
+                .retain(|_, source| source.strong_count() != 0);
+            let span = controller
+                .maps
+                .requested()
+                .filter(|v| v.dimension == dimension)
+                .map_or([256.; 2], |v| v.span);
+            let focus = if selected == dimension {
+                state.camera.target
+            } else {
+                [player.x, player.z]
+            };
+            for (key, columns) in
+                minimap_lod_adapter::snapshots(lod, &state.lod_sources, focus, span, lod_slots)
+            {
+                let source = Arc::downgrade(&columns);
+                let biome_palette = game
+                    .world_biomes
+                    .as_ref()
+                    .unwrap_or_else(|| game.res.biomes())
+                    .clone();
+                let palette = state.palette.ready.clone();
+                let blend_radius = state.palette.blend_radius;
+                let registry = &game.pack.context.assets.registry;
+                let material_color = |name, fallback| {
+                    registry
+                        .default_state(name)
+                        .and_then(|id| texture_color(palette.as_ref(), id.0))
+                        .map_or(fallback, |color| color.rgb)
+                };
+                let snow = material_color("minecraft:snow_block", 0xffffff);
+                let ice = material_color("minecraft:ice", 0xa0a0ff);
+                let resources = Arc::clone(&game.res);
+                let key = maps::LodKey {
+                    x: key.x,
+                    z: key.z,
+                    level: key.level,
+                };
+                let accepted = controller.maps.submit_lod_with_palette(
+                    state.session,
+                    dimension,
+                    key,
+                    palette.is_some(),
+                    move || {
+                        let mut biome_names = BTreeMap::<u16, Arc<str>>::new();
+                        let book = resources.facts();
+                        let [origin_x, origin_z, size, _] = key.bounds();
+                        let stride = size / 16;
+                        let biome_at = |wx: i32, wz: i32| -> Option<u16> {
+                            let dx = i64::from(wx) - origin_x;
+                            let dz = i64::from(wz) - origin_z;
+                            if dx < 0 || dz < 0 || dx >= size || dz >= size {
+                                return None;
                             }
-                            if let Some(kind) = portal {
-                                let (rgb, alpha) = portal_tint(kind);
-                                return maps::Block {
-                                    rgb,
-                                    air,
-                                    alpha,
-                                    hidden: false,
-                                    water: false,
-                                    portal: Some(kind),
-                                };
-                            }
-                            let water = matches!(state.fluid, horizon_client::blocks::Fluid::Water);
-                            let fluid = !matches!(state.fluid, horizon_client::blocks::Fluid::None);
-                            let invisible = matches!(
-                                state.render_shape,
-                                horizon_client::blocks::RenderShape::Invisible
-                            );
-                            if invisible && !fluid {
-                                // Barriers, light blocks, moving pistons and
-                                // other render-invisible blocks leave no pixel.
-                                return maps::Block {
-                                    rgb: 0,
-                                    air,
-                                    alpha: 0,
-                                    hidden: true,
-                                    water: false,
-                                    portal: None,
-                                };
+                            let cell = ((dz / stride) * 16 + (dx / stride)) as usize;
+                            minimap_lod_adapter::surface(&columns, cell)
+                                .map(|surface| surface.biome)
+                        };
+                        let color = |id: horizon_world::registry::BlockStateId, at: [i32; 2]| {
+                            let state = book.states.get(id.0 as usize)?;
+                            if book.is_air(id) {
+                                return None;
                             }
                             let base = horizon_client::blocks::MAP_COLORS
                                 .get(state.map_color as usize)
                                 .copied()
                                 .unwrap_or(0);
-                            let leaf = leaves
-                                .as_ref()
-                                .and_then(|leaves| leaves.states.get(&id.0))
-                                .copied();
-                            let needs_grass = leaf.is_some_and(|leaf| leaf.tint == LeafTint::Grass)
-                                || maps::needs_grass_tint(state.name.as_ref());
-                            let needs_foliage = leaf
-                                .is_some_and(|leaf| leaf.tint == LeafTint::Foliage)
-                                || maps::needs_foliage_tint(state.name.as_ref());
-                            let blend = blend_biome_tints(
-                                &biome_palette,
-                                [x, z],
-                                BIOME_BLEND_RADIUS,
-                                BIOME_BLEND_STEP,
-                                needs_grass,
-                                needs_foliage,
+                            let water = matches!(state.fluid, horizon_client::blocks::Fluid::Water);
+                            Some(surface_rgb(
+                                &state.name,
+                                base,
+                                texture_color(palette.as_ref(), id.0),
                                 water,
-                                |wx, wz| snapshot.biome([wx, y, wz]).map(|biome| biome.0),
-                            );
-                            let rgb = if water {
-                                blend
-                                    .water
-                                    .unwrap_or_else(|| if base == 0 { 0x3f76e4 } else { base })
-                            } else {
-                                leaf.and_then(|leaf| leaf.map_color(blend.grass, blend.foliage))
-                                    .unwrap_or_else(|| {
-                                        plant_color(state.name.as_ref()).unwrap_or_else(|| {
-                                            maps::block_map_color(
-                                                state.name.as_ref(),
-                                                base,
-                                                blend.grass,
-                                                blend.foliage,
-                                            )
-                                        })
-                                    })
+                                None,
+                                |tint| {
+                                    blend_biome_tint(
+                                        &biome_palette,
+                                        at,
+                                        blend_radius,
+                                        tint,
+                                        biome_at,
+                                    )
+                                },
+                            ))
+                        };
+                        let mut tile = maps::Tile {
+                            pixels: vec![0; 1024],
+                            biomes: vec![None; 256],
+                            ..maps::Tile::default()
+                        };
+                        let hidden = |id: horizon_world::registry::BlockStateId| {
+                            book.states.get(id.0 as usize).is_some_and(|state| {
+                                maps::hidden_ground_cover(&state.name, &state.classes)
+                            })
+                        };
+                        for i in 0..minimap_lod_adapter::TILE_CELLS {
+                            let Some(mut surface) = minimap_lod_adapter::surface(&columns, i)
+                            else {
+                                continue;
                             };
-                            let glass = state.classes.iter().any(|class| {
-                                class.as_ref() == "TransparentBlock"
-                                    || class.as_ref() == "HalfTransparentBlock"
-                            }) || state.name.contains("glass");
-                            let soft = matches!(
-                                state.name.as_ref(),
-                                "minecraft:scaffolding" | "minecraft:cobweb"
-                            );
-                            let (rgb, alpha) = if water {
-                                (if rgb == 0 { 0x3f76e4 } else { rgb }, 120)
-                            } else if glass {
-                                let tint = if rgb == 0 {
-                                    dye_color(state.name.as_ref()).unwrap_or(0xbfd8e6)
+                            if hidden(surface.state) {
+                                // A detailed LOD column can retain the terrain under its top face.
+                                let under = minimap_lod_adapter::spans(&columns, i)
+                                    .iter()
+                                    .rev()
+                                    .find(|span| {
+                                        i32::from(span.max) < surface.height
+                                            && !hidden(span.state)
+                                            && !book.is_air(span.state)
+                                    });
+                                if let Some(under) = under {
+                                    surface.state = under.state;
+                                    surface.height = i32::from(under.max);
+                                    surface.biome = under.biome;
+                                } else if surface.water.is_some() {
+                                    surface.state = book.air;
                                 } else {
-                                    rgb
-                                };
-                                let alpha = match state.name.as_ref() {
-                                    "minecraft:tinted_glass" => 190,
-                                    "minecraft:ice"
-                                    | "minecraft:blue_ice"
-                                    | "minecraft:frosted_ice" => 130,
-                                    _ if state.name.contains("glass_pane") => 80,
-                                    _ => 96,
-                                };
-                                (tint, alpha)
-                            } else if soft {
-                                (if rgb == 0 { 0xbfb8a8 } else { rgb }, 90)
-                            } else {
-                                (rgb, 0)
-                            };
-                            maps::Block {
-                                rgb,
-                                air,
-                                alpha,
-                                hidden: false,
-                                water,
-                                portal: None,
+                                    continue;
+                                }
                             }
-                        },
-                        |x, z| snapshot.section_top([x, z]),
-                        [pos.0, pos.1],
-                        minimum,
-                        layer,
-                        |at| {
-                            let id = snapshot.biome(at)?.0;
-                            let info = biome_palette.list.get(id as usize)?;
-                            Some(
-                                names
-                                    .entry(id)
-                                    .or_insert_with(|| Arc::from(info.name.as_str()))
-                                    .clone(),
-                            )
-                        },
-                    )
-                },
-            );
-            if !accepted {
-                break;
-            }
-            state.seen.insert(pos, (weak, layer, Instant::now()));
-            sent += 1;
-            if sent == 4 {
-                break;
+                            let at = [
+                                (origin_x + (i as i64 % 16) * stride + stride / 2) as i32,
+                                (origin_z + (i as i64 / 16) * stride + stride / 2) as i32,
+                            ];
+                            let height = surface
+                                .water
+                                .map_or(surface.height, |(h, _)| h)
+                                .saturating_sub(1);
+                            let snows = dimension == Dimension::Overworld
+                                && biome_palette.list.get(surface.biome as usize).is_some_and(
+                                    |b| b.snows_at(at[0], height, at[1]) == Some(true),
+                                );
+                            let base = color(surface.state, at);
+                            let rgb = if let Some((height, fluid)) = surface.water {
+                                let Some(fluid_color) = color(fluid, at) else {
+                                    continue;
+                                };
+                                if book.states.get(fluid.0 as usize).is_some_and(|s| {
+                                    matches!(s.fluid, horizon_client::blocks::Fluid::Water)
+                                }) {
+                                    maps::lod_water_color(
+                                        base,
+                                        fluid_color,
+                                        height.saturating_sub(surface.height).max(0) as u32,
+                                        snows,
+                                        ice,
+                                    )
+                                } else {
+                                    fluid_color
+                                }
+                            } else {
+                                let Some(base) = base else {
+                                    continue;
+                                };
+                                let name = book
+                                    .states
+                                    .get(surface.state.0 as usize)
+                                    .map_or("", |s| s.name.as_ref());
+                                maps::lod_snow_color(name, base, snow, snows)
+                            };
+                            if let Some(info) = biome_palette.list.get(surface.biome as usize) {
+                                let name = biome_names
+                                    .entry(surface.biome)
+                                    .or_insert_with(|| Arc::from(info.name.as_str()));
+                                tile.biomes[i] = Some(name.clone());
+                            }
+                            tile.heights[i] = surface
+                                .water
+                                .map(|(height, _)| height)
+                                .unwrap_or(surface.height)
+                                .saturating_sub(1);
+                            tile.pixels[i * 4..i * 4 + 4].copy_from_slice(&[
+                                (rgb >> 16) as u8,
+                                (rgb >> 8) as u8,
+                                rgb as u8,
+                                255,
+                            ]);
+                        }
+                        tile
+                    },
+                );
+                if !accepted {
+                    break;
+                }
+                state.lod_sources.insert((key.x, key.z, key.level), source);
             }
         }
     }
@@ -3998,6 +4101,13 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
         controller.maps.request_ahead(view.clone(), target);
         current_view = Some(view);
     }
+    refresh_waypoint_labels(&mut state, controller.settings().waypoint_letters);
+    ::minimap_worldmap_waypoints_reworked::world_markers::publish(
+        &state.waypoints,
+        &state.waypoint_labels,
+        game.control.is_some(),
+    );
+    // Overlay updates can proceed while a new terrain layer is being prepared.
     if let Some(image) = controller.maps.frame()
         && image.view.session == state.session
         && image.view.dimension == selected
@@ -4050,7 +4160,6 @@ pub(super) fn frame(game: &mut Game<'_>, elapsed: Duration) {
             }
         });
     }
-    refresh_waypoint_labels(&mut state, controller.settings().waypoint_letters);
 }
 
 fn minimap_coordinate_lines(game: &Game<'_>, settings: runtime::minimap::Settings) -> Vec<String> {
@@ -4130,7 +4239,22 @@ pub(super) fn hud(game: &Game<'_>, batch: &mut HudBatch, corners: &mut Corners) 
                 } else {
                     x
                 };
-                draw(game, batch, &state, [map_x, y, size, size], false, None);
+                let frame = [map_x, y, size, size];
+                appearance::minimap_frame(
+                    &mut super::host::draw::GameDrawContext::new(game, batch),
+                    frame,
+                    settings.round,
+                );
+                let inset = 3.;
+                let inner = size - 2. * inset;
+                draw(
+                    game,
+                    batch,
+                    &state,
+                    [map_x + inset, y + inset, inner, inner],
+                    false,
+                    None,
+                );
                 for (index, line) in lines.iter().enumerate() {
                     game.map_text(
                         batch,
@@ -4143,28 +4267,6 @@ pub(super) fn hud(game: &Game<'_>, batch: &mut HudBatch, corners: &mut Corners) 
             }
         }
     }
-}
-
-pub(super) fn gui_render_post(
-    game: &Game<'_>,
-    batch: &mut HudBatch,
-    gui_hidden: bool,
-    focused: bool,
-) {
-    apply_sdk_lifecycle(game);
-    if gui_hidden
-        || !focused
-        || !game.native_window()
-        || !game.map_on(runtime::MOD_ID)
-        || game.mod_screen().is_some()
-        || game.screen != crate::game::Screen::Playing
-        || game.native_player().is_none()
-    {
-        return;
-    }
-    let state = state();
-    let settings = runtime::initialize(game.native_data_dir(runtime::MOD_ID)).settings();
-    draw_world_waypoints(game, batch, &state, &settings);
 }
 
 /// The eight compass points as world-space unit steps (`dx`, `dz`): north is
@@ -4535,6 +4637,11 @@ fn draw_map_scene(
             rect,
         );
     }
+    if view.large
+        && let Some(block) = scene.hover
+    {
+        highlight_chunk(game, batch, view, rect, block);
+    }
     draw_live_overlays(batch);
     if let Some(block) = scene.hover {
         highlight(game, batch, view, rect, block);
@@ -4563,7 +4670,7 @@ fn draw_map_scene(
         );
     }
     if let Some(marker) = scene.marker {
-        draw_marker(game, batch, view, rect, marker);
+        draw_marker(game, batch, view, rect, marker, scene.settings);
     }
     draw_directions(
         game,
@@ -4587,8 +4694,7 @@ fn draw(
 ) {
     let _timing = runtime::profiling::measure("hud-map");
     let settings = runtime::initialize(game.native_data_dir(runtime::MOD_ID)).settings();
-    let round = !large && settings.round;
-    if !round {
+    if large {
         game.native_fill(batch, rect, 0xef181b20);
     }
     let valid = state.frame.as_ref().filter(|f| {
@@ -4597,11 +4703,14 @@ fn draw(
             && f.view.session == state.session
     });
     if let Some(frame) = valid {
-        if let Some(mouse) = mouse {
-            let at = frame.view.block_at(
-                f64::from((mouse[0] - rect[0]) / rect[2]) * frame.view.width as f64,
-                f64::from((mouse[1] - rect[1]) / rect[3]) * frame.view.height as f64,
-            );
+        let selection = if large {
+            state.menu.or(state.info)
+        } else {
+            None
+        };
+        let pointed = mouse.and_then(|mouse| hovered_block(&frame.view, rect, mouse));
+        let at = selection.map(|menu| menu.block).or(pointed);
+        if let Some(at) = at {
             runtime::initialize(game.native_data_dir(runtime::MOD_ID))
                 .maps
                 .inspect(
@@ -4611,14 +4720,7 @@ fn draw(
                     at,
                 );
         }
-        let hover = if large {
-            state
-                .menu
-                .map(|menu| menu.block)
-                .or_else(|| mouse.and_then(|mouse| hovered_block(&frame.view, rect, mouse)))
-        } else {
-            None
-        };
+        let hover = if large { at } else { None };
         let marker = game.native_player().map(|player| PlayerMarker {
             at: state.marker,
             yaw: Some(f64::from(player.yaw)),
@@ -4626,6 +4728,11 @@ fn draw(
                 (0xfff0f4fa, 0xffff5050)
             } else {
                 (0xc0f0f4fa, 0xc060a0ff)
+            },
+            shade: if Dimension::from_id(player.dimension) == frame.view.dimension {
+                MarkerShade::Normal
+            } else {
+                MarkerShade::OtherDimension
             },
         });
         let terrain_visible = draw_map_scene(
@@ -4657,36 +4764,8 @@ fn draw(
                     drawn.push([at[0], at[2]]);
                     draw_portal_marker(game, batch, &frame.view, rect, *at, *kind);
                 }
-                if large {
-                    if let Some(menu) = state.menu {
-                        let (chunk, region) = maps::chunk_region(menu.block);
-                        draw_world_box(
-                            game,
-                            batch,
-                            &frame.view,
-                            rect,
-                            [
-                                f64::from(chunk[0] * 16),
-                                f64::from(chunk[1] * 16),
-                                f64::from(chunk[0] * 16 + 16),
-                                f64::from(chunk[1] * 16 + 16),
-                            ],
-                            0xffffd45c,
-                        );
-                        draw_world_box(
-                            game,
-                            batch,
-                            &frame.view,
-                            rect,
-                            [
-                                f64::from(region[0] * 512),
-                                f64::from(region[1] * 512),
-                                f64::from(region[0] * 512 + 512),
-                                f64::from(region[1] * 512 + 512),
-                            ],
-                            0xff58c7ff,
-                        );
-                    }
+                if let Some(menu) = selection {
+                    draw_chunk_region(game, batch, &frame.view, rect, menu.block);
                 }
             },
         );
@@ -4729,336 +4808,633 @@ fn tab(width: f32, index: usize) -> [f32; 4] {
 }
 
 fn information_rect(width: f32, height: f32) -> [f32; 4] {
-    let w = (width - 24.0).clamp(1.0, 560.0);
-    let h = (height - 24.0).clamp(1.0, 260.0);
+    let w = (width - 24.).clamp(1., 520.);
+    let h = (height - 24.).clamp(1., 346.);
     [(width - w) / 2.0, (height - h) / 2.0, w, h]
 }
-fn information_lines(game: &Game<'_>, state: &State, menu: Menu, width: f32) -> Vec<(String, u32)> {
+
+fn draw_chunk_region(
+    game: &Game<'_>,
+    batch: &mut HudBatch,
+    view: &View,
+    rect: [f32; 4],
+    block: [i32; 2],
+) {
+    let (chunk, region) = maps::chunk_region(block);
+    for (cell, size, color) in [(region, 512., REGION_ACCENT), (chunk, 16., CHUNK_ACCENT)] {
+        let [x, z] = cell.map(|v| f64::from(v) * size);
+        draw_world_box(game, batch, view, rect, [x, z, x + size, z + size], color);
+    }
+}
+
+fn lod_source_label() -> &'static str {
+    tr(
+        "LOD — approximate data",
+        "LOD — приблизительные данные",
+        "LOD — données approximatives",
+        "LOD — datos aproximados",
+        "LOD — ungefähre Daten",
+    )
+}
+
+const INFO_TEXT: u32 = 0xffe7edf5;
+const INFO_MUTED: u32 = 0xffa9b9cc;
+const CHUNK_ACCENT: u32 = 0xffffd45c;
+const REGION_ACCENT: u32 = 0xff58c7ff;
+const INFO_ROW: f32 = 14.;
+const INFO_HEADER: f32 = 44.;
+const INFO_FOOTER: f32 = 36.;
+
+struct InformationCard {
+    title: &'static str,
+    accent: u32,
+    fields: Vec<(&'static str, String, u32)>,
+}
+
+impl InformationCard {
+    fn new(title: &'static str, accent: u32) -> Self {
+        Self {
+            title,
+            accent,
+            fields: Vec::new(),
+        }
+    }
+
+    fn field(&mut self, label: &'static str, value: impl Into<String>, color: u32) {
+        self.fields.push((label, value.into(), color));
+    }
+
+    fn bounds(&mut self, [x, z, width, depth]: [i64; 4]) {
+        self.field("X", format!("{x} … {}", x + width - 1), INFO_TEXT);
+        self.field("Z", format!("{z} … {}", z + depth - 1), INFO_TEXT);
+    }
+}
+
+struct MapInformation {
+    subtitle: String,
+    point: InformationCard,
+    chunk: InformationCard,
+    region: InformationCard,
+    lod: Option<InformationCard>,
+}
+
+fn biome_label() -> &'static str {
+    tr("Biome", "Биом", "Biome", "Bioma", "Biom")
+}
+
+fn height_label() -> &'static str {
+    tr("Height", "Высота", "Altitude", "Altura", "Höhe")
+}
+
+fn cached_chunk_source() -> &'static str {
+    tr(
+        "Detailed chunk (cache)",
+        "Подробный чанк (кэш)",
+        "Chunk détaillé (cache)",
+        "Chunk detallado (caché)",
+        "Detaillierter Chunk (Cache)",
+    )
+}
+
+fn missing_layer_source() -> &'static str {
+    tr(
+        "No data for this layer",
+        "Нет данных для этого слоя",
+        "Aucune donnée pour cette couche",
+        "Sin datos para esta capa",
+        "Keine Daten für diese Ebene",
+    )
+}
+
+impl MapInformation {
+    fn new(
+        host: &dyn ClientHost,
+        menu: Menu,
+        layer: Layer,
+        source: &str,
+        biome: Option<&str>,
+        rough: bool,
+    ) -> Self {
+        let mut point = InformationCard::new(
+            tr(
+                "Selected point",
+                "Выбранная точка",
+                "Point sélectionné",
+                "Punto seleccionado",
+                "Ausgewählter Punkt",
+            ),
+            INFO_TEXT,
+        );
+        point.field(
+            tr("Position", "Позиция", "Position", "Posición", "Position"),
+            format!("X {}   Z {}", menu.block[0], menu.block[1]),
+            INFO_TEXT,
+        );
+        if let Some(y) = menu.height {
+            let approx = if menu.height_approximate { "≈" } else { "" };
+            let value = match menu.fluid {
+                Some(fluid) => {
+                    let kind = match fluid.kind {
+                        FluidKind::Water => tr("Water", "Вода", "Eau", "Agua", "Wasser"),
+                        FluidKind::Lava => tr("Lava", "Лава", "Lave", "Lava", "Lava"),
+                    };
+                    localized_format!(
+                        "{kind} · surface Y {y} · bottom Y {}",
+                        "{kind} · поверхность Y {y} · дно Y {}",
+                        "{kind} · surface Y {y} · fond Y {}",
+                        "{kind} · superficie Y {y} · fondo Y {}",
+                        "{kind} · Oberfläche Y {y} · Grund Y {}",
+                        fluid.bottom
+                    )
+                }
+                None => format!("Y {approx}{y}"),
+            };
+            point.field(
+                height_label(),
+                value,
+                if menu.height_approximate {
+                    CHUNK_ACCENT
+                } else {
+                    INFO_TEXT
+                },
+            );
+        }
+        if let Some(biome) = biome {
+            point.field(biome_label(), localized_biome(host, biome), INFO_TEXT);
+        }
+        point.field(
+            tr("Source", "Источник", "Source", "Fuente", "Quelle"),
+            source,
+            if rough { CHUNK_ACCENT } else { INFO_TEXT },
+        );
+
+        let (chunk, region) = maps::chunk_region(menu.block);
+        let area = |title, accent, [x, z]: [i32; 2], size| {
+            let mut card = InformationCard::new(title, accent);
+            card.field(
+                tr("Index", "Индекс", "Indice", "Índice", "Index"),
+                format!("X {x}   Z {z}"),
+                INFO_TEXT,
+            );
+            card.bounds([i64::from(x) * size, i64::from(z) * size, size, size]);
+            card
+        };
+        Self {
+            subtitle: format!(
+                "{}  ·  {}",
+                menu.dimension.label(),
+                cache_layer_label(layer)
+            ),
+            point,
+            chunk: area(
+                tr("Chunk", "Чанк", "Chunk", "Chunk", "Chunk"),
+                CHUNK_ACCENT,
+                chunk,
+                16,
+            ),
+            region: area(
+                tr("Region", "Регион", "Région", "Región", "Region"),
+                REGION_ACCENT,
+                region,
+                512,
+            ),
+            lod: None,
+        }
+    }
+
+    fn add_lod(
+        &mut self,
+        host: &dyn ClientHost,
+        key: maps::LodKey,
+        other_sample: Option<&maps::LodSample>,
+    ) {
+        let mut card = InformationCard::new(
+            tr(
+                "LOD sample",
+                "Отсчёт LOD",
+                "Échantillon LOD",
+                "Muestra LOD",
+                "LOD-Abtastwert",
+            ),
+            CHUNK_ACCENT,
+        );
+        let level = key.level;
+        let stride = 1_i64 << level;
+        card.field(
+            tr("Level", "Уровень", "Niveau", "Nivel", "Stufe"),
+            level.to_string(),
+            CHUNK_ACCENT,
+        );
+        card.field(
+            tr(
+                "Resolution",
+                "Разрешение",
+                "Résolution",
+                "Resolución",
+                "Auflösung",
+            ),
+            localized_format!(
+                "1 sample per {stride}×{stride} blocks",
+                "1 отсчёт на {stride}×{stride} блоков",
+                "1 échantillon pour {stride}×{stride} blocs",
+                "1 muestra por {stride}×{stride} bloques",
+                "1 Abtastwert je {stride}×{stride} Blöcke",
+            ),
+            INFO_TEXT,
+        );
+        card.bounds(key.bounds());
+        if let Some(sample) = other_sample {
+            card.field(
+                height_label(),
+                format!("Y ≈{}", sample.height),
+                CHUNK_ACCENT,
+            );
+            if let Some(biome) = &sample.biome {
+                card.field(biome_label(), localized_biome(host, biome), INFO_TEXT);
+            }
+        }
+        self.lod = Some(card);
+    }
+}
+
+fn live_information(
+    host: &dyn ClientHost,
+    controller: &runtime::Controller,
+    state: &State,
+    menu: Menu,
+) -> MapInformation {
     let layer = state
         .frame
         .as_ref()
         .filter(|frame| frame.view.dimension == menu.dimension)
-        .map(|f| f.view.layer)
+        .map(|frame| frame.view.layer)
         .or_else(|| state.layers.get(&menu.dimension).copied())
         .unwrap_or(Layer::Surface);
-    let coverage = runtime::initialize(game.native_data_dir(runtime::MOD_ID))
-        .maps
-        .coverage();
-    let (chunk, region) = maps::chunk_region(menu.block);
-    let chunk_rect = [i64::from(chunk[0]) * 16, i64::from(chunk[1]) * 16, 16, 16];
-    let region_rect = [
-        i64::from(region[0]) * 512,
-        i64::from(region[1]) * 512,
-        512,
-        512,
-    ];
+    let coverage = controller.maps.coverage();
     let detail = coverage.detailed_at(menu.dimension, layer, menu.block);
-    let lod_sample = coverage.lod_sample(menu.dimension, layer, menu.block);
-    let lod = lod_sample.as_ref().map(|sample| sample.key);
+    let lod = coverage.lod_sample(menu.dimension, layer, menu.block);
+    let rough = !detail && lod.is_some();
+    let displayed = if rough && menu.height.is_none() {
+        Menu {
+            height: lod.as_ref().map(|sample| sample.height),
+            height_approximate: true,
+            ..menu
+        }
+    } else {
+        menu
+    };
+    let biome = if rough {
+        lod.as_ref()
+            .and_then(|sample| sample.biome.as_deref())
+            .map(str::to_owned)
+    } else {
+        coverage
+            .detailed_biome(menu.dimension, layer, menu.block)
+            .map(|name| name.to_string())
+            .or_else(|| {
+                let y = menu.height?;
+                (state.dimension == menu.dimension)
+                    .then(|| biome_at(host, menu.dimension, [menu.block[0], y, menu.block[1]]))
+                    .flatten()
+            })
+    };
     let source = if detail {
+        cached_chunk_source()
+    } else if rough {
+        lod_source_label()
+    } else {
+        missing_layer_source()
+    };
+    let mut info = MapInformation::new(host, displayed, layer, source, biome.as_deref(), rough);
+    let (chunk, region) = maps::chunk_region(menu.block);
+    let bounds = |[x, z]: [i32; 2], size| [i64::from(x) * size, i64::from(z) * size, size, size];
+    let chunk_lod = coverage
+        .counts(menu.dimension, Layer::Surface, bounds(chunk, 16))
+        .1;
+    let region_bounds = bounds(region, 512);
+    let (detailed, mut region_lod) = coverage.counts(menu.dimension, layer, region_bounds);
+    if layer != Layer::Surface {
+        region_lod = coverage
+            .counts(menu.dimension, Layer::Surface, region_bounds)
+            .1;
+    }
+    if chunk_lod > 0 {
+        info.chunk.field(
+            lod_footprints_label(layer),
+            chunk_lod.to_string(),
+            CHUNK_ACCENT,
+        );
+    }
+    info.region.field(
         tr(
-            "Detailed client chunk (cached)",
-            "Подробный клиентский чанк (кэш)",
-            "Chunk client détaillé (en cache)",
-            "Chunk detallado del cliente (caché)",
-            "Detaillierter Client-Chunk (Cache)",
-        )
-    } else if lod.is_some() {
+            "Detailed chunks",
+            "Подробные чанки",
+            "Chunks détaillés",
+            "Chunks detallados",
+            "Detaillierte Chunks",
+        ),
+        format!("{detailed} / 1024"),
+        INFO_TEXT,
+    );
+    info.region.field(
+        lod_footprints_label(layer),
+        region_lod.to_string(),
+        if region_lod > 0 {
+            CHUNK_ACCENT
+        } else {
+            INFO_MUTED
+        },
+    );
+    if let Some(lod) = &lod {
+        info.add_lod(host, lod.key, detail.then_some(lod));
+    }
+    info
+}
+
+fn lod_footprints_label(layer: Layer) -> &'static str {
+    if layer == Layer::Surface {
         tr(
-            "LOD — approximate data",
-            "LOD — приблизительные данные",
-            "LOD — données approximatives",
-            "LOD — datos aproximados",
-            "LOD — ungefähre Daten",
+            "LOD tiles",
+            "Тайлы LOD",
+            "Tuiles LOD",
+            "Teselas LOD",
+            "LOD-Kacheln",
         )
     } else {
         tr(
-            "No data for this layer",
-            "Нет данных для этого слоя",
-            "Aucune donnée pour cette couche",
-            "Sin datos para esta capa",
-            "Keine Daten für diese Ebene",
+            "Surface LOD tiles",
+            "Тайлы LOD поверхности",
+            "Tuiles LOD de surface",
+            "Teselas LOD de superficie",
+            "Oberflächen-LOD-Kacheln",
         )
-    };
-    let layer_text = match layer {
-        Layer::Surface => tr(
-            "Surface",
-            "Поверхность",
-            "Surface",
-            "Superficie",
-            "Oberfläche",
-        )
-        .to_owned(),
-        Layer::Below(y) => localized_format!(
-            "Below Y {y}",
-            "Ниже Y {y}",
-            "Sous Y {y}",
-            "Por debajo de Y {y}",
-            "Unter Y {y}"
-        ),
-    };
-    let normal = 0xffe1e7ed;
-    let yellow = 0xffffd45c;
-    let mut lines = vec![
-        (
-            format!("{} — {}", menu.dimension.label(), layer_text),
-            normal,
-        ),
-        (
-            format!("X: {}  Z: {}", menu.block[0], menu.block[1]),
-            normal,
-        ),
-    ];
-    if let (Some(y), Some(fluid)) = (menu.height, menu.fluid) {
-        let kind = match fluid.kind {
-            FluidKind::Water => tr("Water", "Вода", "Eau", "Agua", "Wasser"),
-            FluidKind::Lava => tr("Lava", "Лава", "Lave", "Lava", "Lava"),
-        };
-        lines.push((
-            localized_format!(
-                "{}: surface Y {y}, bottom Y {}",
-                "{}: поверхность Y {y}, дно Y {}",
-                "{} : surface Y {y}, fond Y {}",
-                "{}: superficie Y {y}, fondo Y {}",
-                "{}: Oberfläche Y {y}, Grund Y {}",
-                kind,
-                fluid.bottom
-            ),
-            normal,
-        ));
     }
-    lines.extend([
-        (
-            localized_format!(
-                "Chunk: {} / {}",
-                "Чанк: {} / {}",
-                "Chunk : {} / {}",
-                "Chunk: {} / {}",
-                "Chunk: {} / {}",
-                chunk[0],
-                chunk[1]
-            ),
-            normal,
-        ),
-        (
-            format!(
-                "X {}..{}   Z {}..{}",
-                chunk_rect[0],
-                chunk_rect[0] + 15,
-                chunk_rect[1],
-                chunk_rect[1] + 15
-            ),
-            normal,
-        ),
-        (
-            source.to_owned(),
-            if !detail && lod.is_some() {
-                yellow
-            } else {
-                normal
-            },
-        ),
-    ]);
-    if let Some(key) = lod {
-        let stride = 1_i64 << key.level;
-        let level = key.level;
-        lines.push((
-            localized_format!(
-                "LOD quality: level {level} (1 sample per {stride}×{stride} blocks)",
-                "Качество LOD: уровень {level} (1 отсчёт на {stride}×{stride} блоков)",
-                "Qualité LOD : niveau {level} (1 échantillon pour {stride}×{stride} blocs)",
-                "Calidad LOD: nivel {level} (1 muestra por {stride}×{stride} bloques)",
-                "LOD-Qualität: Stufe {level} (1 Abtastwert je {stride}×{stride} Blöcke)",
-            ),
-            yellow,
-        ));
-        let b = key.bounds();
-        lines.push((
-            format!(
-                "LOD: X {}..{}  Z {}..{}",
-                b[0],
-                b[0] + b[2] - 1,
-                b[1],
-                b[1] + b[3] - 1
-            ),
-            normal,
-        ));
-    }
-    if let Some(sample) = lod_sample {
-        let biome = sample
-            .biome
-            .as_ref()
-            .map(|id| localized_biome(id))
-            .unwrap_or_else(|| {
-                tr("Biome: —", "биом: —", "Biome : —", "Bioma: —", "Biom: —").into()
-            });
-        lines.push((format!("LOD: Y ≈{} | {biome}", sample.height), yellow));
-    }
-    for (is_region, bounds) in [(false, chunk_rect), (true, region_rect)] {
-        let (d, _) = coverage.counts(menu.dimension, layer, bounds);
-        let (_, l) = coverage.counts(menu.dimension, Layer::Surface, bounds);
-        if is_region {
-            lines.push((
-                localized_format!(
-                    "Region: {} / {} (32×32 chunks)",
-                    "Регион: {} / {} (32×32 чанка)",
-                    "Région : {} / {} (32×32 chunks)",
-                    "Región: {} / {} (32×32 chunks)",
-                    "Region: {} / {} (32×32 Chunks)",
-                    region[0],
-                    region[1]
-                ),
-                normal,
-            ));
-            lines.push((
-                format!(
-                    "X {}..{}   Z {}..{}",
-                    bounds[0],
-                    bounds[0] + 511,
-                    bounds[1],
-                    bounds[1] + 511
-                ),
-                normal,
-            ));
-        }
-        if l > 0 {
-            let area = if is_region {
-                tr("Region", "Регион", "Région", "Región", "Region")
-            } else {
-                tr("Chunk", "Чанк", "Chunk", "Chunk", "Chunk")
-            };
-            let status = if d > 0 {
-                tr(
-                    "mixed coverage: detailed + LOD",
-                    "смешанное покрытие: подробное + LOD",
-                    "couverture mixte : détaillée + LOD",
-                    "cobertura mixta: detallada + LOD",
-                    "gemischte Abdeckung: detailliert + LOD",
-                )
-            } else {
-                tr(
-                    "LOD coverage — approximate",
-                    "LOD-покрытие — приблизительно",
-                    "couverture LOD — approximative",
-                    "cobertura LOD — aproximada",
-                    "LOD-Abdeckung — ungefähr",
-                )
-            };
-            lines.push((format!("{area}: {status}"), yellow));
-            if layer != Layer::Surface {
-                lines.push((
-                    tr(
-                        "Surface LOD cannot describe this underground layer",
-                        "Наружный LOD не описывает этот подземный слой",
-                        "Le LOD de surface ne décrit pas cette couche souterraine",
-                        "El LOD de superficie no describe esta capa subterránea",
-                        "Oberflächen-LOD beschreibt diese unterirdische Ebene nicht",
-                    )
-                    .to_owned(),
-                    yellow,
-                ));
-            }
-        }
-        if is_region {
-            lines.push((
-                localized_format!(
-                    "Cached detailed chunks: {d}; LOD footprints: {l}",
-                    "Подробных чанков в кэше: {d}; LOD-тайлов: {l}",
-                    "Chunks détaillés en cache : {d} ; tuiles LOD : {l}",
-                    "Chunks detallados en caché: {d}; teselas LOD: {l}",
-                    "Detaillierte Chunks im Cache: {d}; LOD-Kacheln: {l}"
-                ),
-                normal,
-            ));
-        }
-    }
-    lines.push((
-        tr(
-            "Visit history is not recorded yet",
-            "История посещений пока не записывается",
-            "L’historique des visites n’est pas encore enregistré",
-            "El historial de visitas aún no se registra",
-            "Der Besuchsverlauf wird noch nicht aufgezeichnet",
-        )
-        .to_owned(),
-        0xff9faebd,
-    ));
-    let mut wrapped = Vec::new();
-    for (text, color) in lines {
-        let mut line = String::new();
-        for word in text.split_whitespace() {
-            let next = if line.is_empty() {
-                word.to_owned()
-            } else {
-                format!("{line} {word}")
-            };
-            if !line.is_empty() && game.map_text_width(&next) > width {
-                wrapped.push((std::mem::take(&mut line), color));
-            }
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(word);
-        }
-        if !line.is_empty() {
-            wrapped.push((line, color));
-        }
-    }
-    wrapped
 }
-fn draw_information(game: &Game<'_>, batch: &mut HudBatch, state: &State, menu: Menu) {
-    game.native_fill(batch, [0.0, 0.0, batch.width, batch.height], 0x98000000);
-    let rect = information_rect(batch.width, batch.height);
-    game.native_fill(batch, rect, 0xff151d27);
-    game.map_text(
-        batch,
-        tr(
-            "Chunk / region",
-            "Чанк / регион",
-            "Chunk / région",
-            "Chunk / región",
-            "Chunk / Region",
-        ),
-        [rect[0] + 10.0, rect[1] + 8.0],
-        0xffffff,
-        true,
-    );
-    let lines = information_lines(game, state, menu, rect[2] - 24.0);
-    let visible = ((rect[3] - 56.0) / 12.0).max(1.0) as usize;
-    let start = state
-        .info_scroll
-        .offset(lines.len().saturating_sub(visible));
-    for (i, (text, color)) in lines.iter().skip(start).take(visible).enumerate() {
-        game.map_text(
-            batch,
+
+struct InformationColumn {
+    left: f32,
+    width: f32,
+    top: usize,
+    accent: u32,
+    lines: Vec<InformationRow>,
+}
+
+struct InformationRow {
+    label: Option<&'static str>,
+    left: f32,
+    text: String,
+    color: u32,
+}
+
+impl InformationColumn {
+    fn new(
+        host: &dyn ClientHost,
+        card: InformationCard,
+        left: f32,
+        width: f32,
+        top: usize,
+    ) -> Self {
+        let inner = (width - 20.).max(1.);
+        let label_width = card
+            .fields
+            .iter()
+            .map(|(label, _, _)| sdk_text_width(host, label))
+            .fold(0., f32::max)
+            + 12.;
+        let inline = inner - label_width >= 78.;
+        let value_x = if inline { label_width } else { 0. };
+        let row = |text, color| InformationRow {
+            label: None,
+            left: 0.,
             text,
-            [rect[0] + 10.0, rect[1] + 25.0 + i as f32 * 12.0],
-            *color,
-            true,
-        );
+            color,
+        };
+        let mut lines = information_wrap(host, card.title, inner)
+            .into_iter()
+            .map(|text| row(text, card.accent))
+            .collect::<Vec<_>>();
+        for (label, value, color) in card.fields {
+            if !inline {
+                lines.extend(
+                    information_wrap(host, label, inner)
+                        .into_iter()
+                        .map(|text| row(text, INFO_MUTED)),
+                );
+            }
+            let values = information_wrap(host, &value, inner - value_x);
+            lines.extend(
+                values
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, text)| InformationRow {
+                        label: (inline && index == 0).then_some(label),
+                        left: value_x,
+                        text,
+                        color,
+                    }),
+            );
+        }
+        Self {
+            left,
+            width,
+            top,
+            accent: card.accent,
+            lines,
+        }
     }
-    if lines.len() > visible {
-        let area = rect[3] - 56.0;
-        let thumb = area * visible as f32 / lines.len() as f32;
-        let y = rect[1]
-            + 25.0
-            + (area - thumb) * start as f32 / lines.len().saturating_sub(visible).max(1) as f32;
-        game.native_fill(batch, [rect[0] + rect[2] - 7.0, y, 3.0, thumb], 0xffa2b2bf);
+
+    fn end(&self) -> usize {
+        self.top + self.lines.len()
     }
-    button(
+}
+
+fn sdk_text_width(host: &dyn ClientHost, text: &str) -> f32 {
+    host.text_width(&mod_api::Text::literal(text))
+        .unwrap_or_default() as f32
+}
+
+fn information_wrap(host: &dyn ClientHost, text: &str, width: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let next = if line.is_empty() {
+            word.to_owned()
+        } else {
+            format!("{line} {word}")
+        };
+        if !line.is_empty() && sdk_text_width(host, &next) > width {
+            lines.push(std::mem::replace(&mut line, word.to_owned()));
+        } else {
+            line = next;
+        }
+    }
+    lines.push(line);
+    lines
+}
+
+fn information_columns(
+    host: &dyn ClientHost,
+    info: MapInformation,
+    rect: [f32; 4],
+) -> Vec<InformationColumn> {
+    let left = rect[0] + 10.;
+    let width = (rect[2] - 24.).max(1.);
+    let point = InformationColumn::new(host, info.point, left, width, 0);
+    let next = point.end() + 1;
+    let (area_width, region_left) = if width >= 392. {
+        let half = (width - 8.) / 2.;
+        (half, left + half + 8.)
+    } else {
+        (width, left)
+    };
+    let chunk = InformationColumn::new(host, info.chunk, left, area_width, next);
+    let region_row = if region_left == left {
+        chunk.end() + 1
+    } else {
+        next
+    };
+    let region = InformationColumn::new(host, info.region, region_left, area_width, region_row);
+    let next = chunk.end().max(region.end()) + 1;
+    let mut columns = vec![point, chunk, region];
+    if let Some(lod) = info.lod {
+        columns.push(InformationColumn::new(host, lod, left, width, next));
+    }
+    columns
+}
+
+fn information_close(rect: [f32; 4]) -> [f32; 4] {
+    let width = (rect[2] - 20.).clamp(1., 84.);
+    [
+        rect[0] + rect[2] - width - 10.,
+        rect[1] + rect[3] - 28.,
+        width,
+        20.,
+    ]
+}
+
+fn information_visible(rect: [f32; 4]) -> usize {
+    ((rect[3] - INFO_HEADER - INFO_FOOTER) / INFO_ROW).max(0.) as usize
+}
+
+fn information_rows(columns: &[InformationColumn]) -> usize {
+    columns
+        .iter()
+        .map(InformationColumn::end)
+        .max()
+        .unwrap_or(0)
+}
+
+fn draw_information_panel(
+    game: &Game<'_>,
+    batch: &mut HudBatch,
+    info: MapInformation,
+    scroll: &runtime::ListScroll,
+) {
+    let mouse = game.cursor();
+    draw_information_panel_sdk(
         game,
-        batch,
+        &mut super::host::draw::GameDrawContext::new(game, batch),
+        mouse,
+        info,
+        scroll,
+    );
+}
+
+fn draw_information_panel_sdk(
+    host: &dyn ClientHost,
+    draw: &mut dyn DrawContext,
+    mouse: [f32; 2],
+    info: MapInformation,
+    scroll: &runtime::ListScroll,
+) {
+    let [screen_width, screen_height] = draw.size();
+    draw.fill([0., 0., screen_width, screen_height], 0x82000000);
+    let rect = information_rect(screen_width, screen_height);
+    let [x, y, width, height] = rect;
+    draw.fill(rect, 0xff101722);
+    draw.fill([x, y, width, 2.], 0xff526b87);
+    draw.fill([x, y + INFO_HEADER - 7., width, 1.], 0xff28374a);
+    paint_button_icon_sdk(draw, ButtonIcon::Info, [x + 10., y + 10.], true);
+    draw.text(
+        &fit_text_with(chunk_information_label(), (width - 38.).max(1.), |s| {
+            draw.text_width(s)
+        }),
+        [x + 24., y + 10.],
+        INFO_TEXT,
+        false,
+    );
+    draw.text(
+        &fit_text_with(&info.subtitle, (width - 34.).max(1.), |s| {
+            draw.text_width(s)
+        }),
+        [x + 24., y + 24.],
+        INFO_MUTED,
+        false,
+    );
+
+    let columns = information_columns(host, info, rect);
+    let rows = information_rows(&columns);
+    let visible = information_visible(rect);
+    let max = rows.saturating_sub(visible);
+    let start = scroll.offset(max);
+    let body_y = y + INFO_HEADER;
+    for column in columns {
+        let first = column.top.max(start);
+        let end = column.end().min(start + visible);
+        if first >= end {
+            continue;
+        }
+        let top = body_y + (first - start) as f32 * INFO_ROW;
+        let card_height = (end - first) as f32 * INFO_ROW;
+        draw.fill([column.left, top, column.width, card_height], 0xff1a2636);
+        draw.fill([column.left, top, 2., card_height], column.accent);
+        let text_x = column.left + 10.;
+        for (index, row) in column.lines[(first - column.top)..(end - column.top)]
+            .iter()
+            .enumerate()
+        {
+            let y = top + index as f32 * INFO_ROW + 3.;
+            if let Some(label) = row.label {
+                draw.text(label, [text_x, y], INFO_MUTED, false);
+            }
+            draw.text(
+                &fit_text_with(&row.text, (column.width - 20. - row.left).max(1.), |s| {
+                    draw.text_width(s)
+                }),
+                [text_x + row.left, y],
+                row.color,
+                false,
+            );
+        }
+    }
+    if max > 0 && visible > 0 {
+        let track = visible as f32 * INFO_ROW;
+        let thumb = (track * visible as f32 / rows as f32).max(8.);
+        let top = body_y + (track - thumb) * start as f32 / max as f32;
+        draw.fill([x + width - 8., body_y, 3., track], 0xff273649);
+        draw.fill([x + width - 8., top, 3., thumb], 0xff8da5bf);
+    }
+    draw.fill([x, y + height - INFO_FOOTER, width, 1.], 0xff28374a);
+    button_sdk(
+        draw,
         ButtonIcon::Cancel,
-        [
-            rect[0] + rect[2] - 82.0,
-            rect[1] + rect[3] - 24.0,
-            72.0,
-            18.0,
-        ],
+        information_close(rect),
         tr("Close", "Закрыть", "Fermer", "Cerrar", "Schließen"),
-        game.cursor(),
+        mouse,
         true,
     );
+}
+
+fn scroll_information(
+    host: &dyn ClientHost,
+    screen: &mod_api::ScreenView<'_>,
+    info: MapInformation,
+    scroll: &mut runtime::ListScroll,
+    delta: f64,
+) {
+    let rect = information_rect(screen.rect[2], screen.rect[3]);
+    let rows = information_rows(&information_columns(host, info, rect));
+    scroll.scroll(delta, rows.saturating_sub(information_visible(rect)));
 }
 
 fn nether_coordinates(view: &View, block: [i32; 2]) -> Option<String> {
@@ -5091,25 +5467,32 @@ fn draw_dimension_tab(
     selected: bool,
     available: bool,
 ) {
-    button(
-        game,
-        batch,
-        ButtonIcon::Plain,
+    let mouse = game.cursor();
+    draw_dimension_tab_sdk(
+        &mut super::host::draw::GameDrawContext::new(game, batch),
+        mouse,
         rect,
-        "",
-        game.cursor(),
+        dimension,
+        selected,
         available,
     );
-    if selected && available {
-        game.native_fill(batch, rect, 0xe032624b);
-    }
-    dimension_icon(game, batch, dimension, [rect[0] + 4., rect[1] + 4.]);
-    let label = fit_text(game, dimension.label(), rect[2] - 25.);
-    game.map_text(
-        batch,
+}
+
+fn draw_dimension_tab_sdk(
+    draw: &mut dyn DrawContext,
+    mouse: [f32; 2],
+    rect: [f32; 4],
+    dimension: Dimension,
+    selected: bool,
+    available: bool,
+) {
+    button_background_sdk(draw, rect, available, selected || inside(mouse, rect));
+    dimension_icon_sdk(draw, dimension, [rect[0] + 4., rect[1] + 4.]);
+    let label = fit_text_with(dimension.label(), rect[2] - 25., |s| draw.text_width(s));
+    draw.text(
         &label,
         [rect[0] + 24., rect[1] + 8.],
-        if available { 0xffffff } else { 0x707880 },
+        if available { 0xffffffff } else { 0xffa0a0a0 },
         true,
     );
 }
@@ -5117,7 +5500,8 @@ fn draw_dimension_tab(
 fn draw_map_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
     let mouse = game.cursor();
     let rect = rectangle(batch.width, batch.height);
-    draw(game, batch, state, rect, true, Some(mouse));
+    let pointer = (!over_map_controls(mouse, batch.width, batch.height)).then_some(mouse);
+    draw(game, batch, state, rect, true, pointer);
     let mut coordinates = tr(
         "Cursor: —",
         "Курсор: —",
@@ -5202,7 +5586,7 @@ fn draw_map_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
         }
         if state.dimension == frame.view.dimension {
             if let Some(y) = height.or_else(|| game.native_player().map(|p| p.y.floor() as i32)) {
-                biome = known_biome(game, state.dimension, [block[0], y, block[1]]);
+                biome = biome_at(game, state.dimension, [block[0], y, block[1]]);
             }
         }
         if biome.is_none() {
@@ -5251,7 +5635,7 @@ fn draw_map_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
     );
     let mut label = biome.as_deref().map_or_else(
         || tr("Biome: —", "биом: —", "Biome : —", "Bioma: —", "Biom: —").to_owned(),
-        localized_biome,
+        |biome| localized_biome(game, biome),
     );
     if lod_warning {
         label.push_str(tr(
@@ -5306,7 +5690,17 @@ fn draw_map_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
         );
     }
     if let Some(info) = state.info {
-        draw_information(game, batch, state, info);
+        draw_information_panel(
+            game,
+            batch,
+            live_information(
+                game,
+                runtime::initialize(game.native_data_dir(runtime::MOD_ID)),
+                state,
+                info,
+            ),
+            &state.info_scroll,
+        );
     }
 }
 
@@ -5404,16 +5798,16 @@ fn cache_kind(world: Option<&str>) -> &'static str {
         ),
     }
 }
-fn cache_text(game: &Game<'_>, value: &str, width: f32) -> String {
+fn cache_text(draw: &dyn DrawContext, value: &str, width: f32) -> String {
     let mut text: String = value
         .chars()
         .filter(|c| !c.is_control())
         .take(160)
         .collect();
-    if game.map_text_width(&text) <= width {
+    if draw.text_width(&text) <= width {
         return text;
     }
-    while !text.is_empty() && game.map_text_width(&format!("{text}…")) > width {
+    while !text.is_empty() && draw.text_width(&format!("{text}…")) > width {
         text.pop();
     }
     format!("{text}…")
@@ -5434,8 +5828,7 @@ fn cache_icon(bytes: &[u8]) -> Option<Arc<Vec<u8>>> {
         .filter(|(w, h, p)| *w == 64 && *h == 64 && p.len() == 64 * 64 * 4)
         .map(|(_, _, p)| Arc::new(p))
 }
-fn refresh_cache_catalog(game: &Game<'_>) {
-    let controller = runtime::initialize(game.native_data_dir(runtime::MOD_ID));
+fn refresh_cache_catalog(controller: &runtime::Controller) {
     controller.caches.refresh(|rows| {
         use std::io::Read;
         let saves = std::env::current_dir()?.join("saves");
@@ -5481,24 +5874,11 @@ fn refresh_cache_catalog(game: &Game<'_>) {
         Ok(())
     });
 }
-fn cache_title() -> &'static str {
-    tr(
-        "Map caches",
-        "Кеши карт",
-        "Caches des cartes",
-        "Cachés de mapas",
-        "Karten-Caches",
-    )
-}
-
-fn title_cache_button(width: f32) -> [f32; 4] {
-    [12., 12., (width - 24.).clamp(1., 124.), 18.]
-}
-
 fn close_cache_manager(state: &mut State) {
     runtime::set_text_input(false);
     state.caches.title_open = false;
     state.caches.preview = None;
+    state.caches.displayed = None;
     state.caches.confirm = None;
     state.caches.confirm_delete = None;
     state.set_mode(Mode::Map);
@@ -5524,6 +5904,21 @@ impl CachePreview {
         self.layers()
             .get(self.layer_index)
             .map_or(Layer::Surface, |(layer, _)| *layer)
+    }
+
+    fn probe(&self) -> Option<PreviewProbe> {
+        self.hover
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|probe| probe.dimension == self.dimension && probe.layer == self.layer())
+            .cloned()
+    }
+
+    fn column_at(&self, dimension: Dimension, point: [i32; 2]) -> Option<maps::CachedColumn> {
+        self.probe()
+            .filter(|probe| probe.dimension == dimension && probe.point == point)
+            .and_then(|probe| probe.column)
     }
 }
 
@@ -5551,36 +5946,47 @@ fn cache_layer_label(layer: Layer) -> String {
     }
 }
 
+fn preview_footer(width: f32, height: f32) -> [f32; 4] {
+    let h = height.min(24.);
+    [8., (height - h - 8.).max(0.), (width - 16.).max(1.), h]
+}
+
 fn over_preview_controls(mouse: [f32; 2], width: f32, height: f32) -> bool {
-    inside(mouse, map_footer(width, height))
+    inside(mouse, preview_footer(width, height))
         || inside(mouse, preview_move_button(width))
         || inside(mouse, preview_layer_button(width))
         || (0..4).any(|i| inside(mouse, tab(width, i)))
 }
 
 fn open_preview(
-    game: &Game<'_>,
+    controller: &runtime::Controller,
     entry: &runtime::cache_manager::Entry,
+    style: Option<Arc<Mutex<SavedMapStyle>>>,
 ) -> Result<CachePreview, String> {
-    let directory = game.native_data_dir(runtime::MOD_ID).join("cache");
+    let directory = ::minimap_worldmap_waypoints_reworked::data_dir()
+        .ok_or("Map cache directory unavailable")?
+        .join("cache");
     let world = entry.world.clone().ok_or("Unknown cache identity")?;
     let file = entry.file.clone();
     let (wake, changes) = std::sync::mpsc::sync_channel(1);
     let (updates, response) = std::sync::mpsc::sync_channel(1);
     let request = Arc::new(Mutex::new(None::<PreviewRequest>));
     let prepared = Arc::new(Mutex::new(None));
-    let (requested, output) = (request.clone(), prepared.clone());
+    let hover = Arc::new(Mutex::new(None));
+    let (requested, output, hover_output) = (request.clone(), prepared.clone(), hover.clone());
     let preview_world = world.clone();
+    let saved = style.and_then(|style| saved_tile_source(&world, style));
     std::thread::Builder::new()
         .name("map-preview".into())
         .spawn(move || {
-            let mut preview = match maps::Preview::open(&directory, &file, &preview_world) {
-                Ok(preview) => preview,
-                Err(error) => {
-                    let _ = updates.send(PreviewUpdate::Error(error.to_string()));
-                    return;
-                }
-            };
+            let mut preview =
+                match maps::Preview::open_with_saved(&directory, &file, &preview_world, saved) {
+                    Ok(preview) => preview,
+                    Err(error) => {
+                        let _ = updates.send(PreviewUpdate::Error(error.to_string()));
+                        return;
+                    }
+                };
             if updates
                 .send(PreviewUpdate::Ready(
                     preview.dimensions.clone(),
@@ -5592,6 +5998,7 @@ fn open_preview(
             }
             let mut pending = false;
             let mut portals_pending = false;
+            let mut last_probe = None;
             let mut previous = None::<(View, View, Arc<maps::TerrainAtlas>)>;
             loop {
                 use std::sync::mpsc::RecvTimeoutError;
@@ -5612,6 +6019,18 @@ fn open_preview(
                 else {
                     continue;
                 };
+                // Publish hover metadata before terrain preparation and portal scans.
+                let probe = point.map(|point| (view.dimension, view.layer, point));
+                if probe != last_probe {
+                    let result = probe.map(|(dimension, layer, point)| PreviewProbe {
+                        dimension,
+                        layer,
+                        point,
+                        column: preview.column(dimension, layer, point),
+                    });
+                    *hover_output.lock().unwrap_or_else(|e| e.into_inner()) = result;
+                    last_probe = probe;
+                }
                 let atlas = if !pending
                     && let Some((old, old_target, atlas)) = &previous
                     && *old == view
@@ -5631,29 +6050,25 @@ fn open_preview(
                         }
                     }
                 };
-                let column =
-                    point.and_then(|point| preview.column(view.dimension, view.layer, point));
                 let portals = preview.portals(&view);
                 portals_pending = preview.portals_pending();
                 *output.lock().unwrap_or_else(|e| e.into_inner()) = Some(PreparedPreview {
                     dimension: view.dimension,
                     layer: view.layer,
                     atlas,
-                    point,
-                    column,
                     portals,
                 });
             }
         })
         .map_err(|error| error.to_string())?;
-    let controller = runtime::initialize(game.native_data_dir(runtime::MOD_ID));
     let waypoints = controller.waypoints(&world);
     let waypoint_letters = controller.settings().waypoint_letters;
     let waypoint_labels = runtime::waypoint_labels(&waypoints, waypoint_letters);
     Ok(CachePreview {
-        name: entry.name.clone(),
         world,
         menu: None,
+        info: None,
+        info_scroll: Default::default(),
         form: None,
         notice: None,
         waypoints,
@@ -5662,12 +6077,14 @@ fn open_preview(
         wake,
         request,
         prepared,
+        hover,
         response,
         dimensions: Vec::new(),
         layer_index: 0,
         position: None,
         camera: maps::Camera::new([0.; 2], 2.),
         last_frame: Instant::now(),
+        displayed: None,
         dimension: Dimension::Overworld,
         uploaded: None,
         page_images: Vec::new(),
@@ -5680,7 +6097,7 @@ fn draw_cache_frontend(game: &Game<'_>, batch: &mut HudBatch, state: &mut State)
     if let Some(preview) = &mut state.caches.preview {
         draw_preview(game, batch, preview);
     } else {
-        draw_cache_screen(game, batch, state);
+        draw_cache_background(game, batch, state);
     }
 }
 
@@ -5740,11 +6157,15 @@ fn draw_preview(game: &Game<'_>, batch: &mut HudBatch, preview: &mut CachePrevie
         batch.scale,
     );
     let mouse = game.cursor();
-    let point = preview.menu.map(|menu| menu.block).or_else(|| {
-        (preview.form.is_none() && !over_preview_controls(mouse, batch.width, batch.height))
-            .then(|| hovered_block(&view, rect, mouse))
-            .flatten()
-    });
+    let point = preview
+        .menu
+        .or(preview.info)
+        .map(|menu| menu.block)
+        .or_else(|| {
+            (preview.form.is_none() && !over_preview_controls(mouse, batch.width, batch.height))
+                .then(|| hovered_block(&view, rect, mouse))
+                .flatten()
+        });
     if preview.error.is_none() && !preview.dimensions.is_empty() {
         let request = PreviewRequest {
             target: camera_target(&view, &preview.camera),
@@ -5786,6 +6207,7 @@ fn draw_preview(game: &Game<'_>, batch: &mut HudBatch, preview: &mut CachePrevie
             at: [f64::from(at.block[0]) + 0.5, f64::from(at.block[2]) + 0.5],
             yaw: at.yaw.map(f64::from),
             colors: (0xff343434, 0xffaaaaaa),
+            shade: MarkerShade::Offline,
         });
     let frame = maps::Frame {
         view: view.clone(),
@@ -5809,6 +6231,9 @@ fn draw_preview(game: &Game<'_>, batch: &mut HudBatch, preview: &mut CachePrevie
             settings: &settings,
         },
         |batch| {
+            if let Some(menu) = preview.menu.or(preview.info) {
+                draw_chunk_region(game, batch, &view, rect, menu.block);
+            }
             if let Some(prepared) = &prepared {
                 for &(at, kind) in prepared.portals.iter() {
                     draw_portal_marker(game, batch, &view, rect, at, kind);
@@ -5816,135 +6241,63 @@ fn draw_preview(game: &Game<'_>, batch: &mut HudBatch, preview: &mut CachePrevie
             }
         },
     );
-    button(
-        game,
-        batch,
+    preview.displayed = Some((view, point));
+}
+
+fn draw_preview_controls(
+    host: &dyn ClientHost,
+    draw: &mut dyn DrawContext,
+    preview: &CachePreview,
+    mouse: [f32; 2],
+) {
+    let Some((view, point)) = &preview.displayed else {
+        return;
+    };
+    let [width, height] = draw.size();
+    button_sdk(
+        draw,
         ButtonIcon::Back,
-        tab(batch.width, 0),
+        tab(width, 0),
         tr("Back", "Назад", "Retour", "Atrás", "Zurück"),
         mouse,
         true,
     );
     for (index, dimension) in Dimension::ALL.into_iter().enumerate().skip(1) {
-        let tab = tab(batch.width, index);
+        let tab = tab(width, index);
         let available = preview.dimensions.iter().any(|d| d.dimension == dimension);
-        draw_dimension_tab(
-            game,
-            batch,
+        draw_dimension_tab_sdk(
+            draw,
+            mouse,
             tab,
             dimension,
             dimension == view.dimension,
             available,
         );
     }
-    button(
-        game,
-        batch,
+    button_sdk(
+        draw,
         ButtonIcon::Move,
-        preview_move_button(batch.width),
+        preview_move_button(width),
         move_view_label(),
         mouse,
         !preview.dimensions.is_empty(),
     );
     if !preview.layers().is_empty() {
-        button(
-            game,
-            batch,
+        button_sdk(
+            draw,
             ButtonIcon::Next,
-            preview_layer_button(batch.width),
+            preview_layer_button(width),
             &cache_layer_label(preview.layer()),
             mouse,
             preview.layers().len() > 1,
         );
     }
-    let footer = if let Some(error) = &preview.error {
-        error.clone()
-    } else if preview.dimensions.is_empty() {
-        tr(
-            "Loading map…",
-            "Загрузка карты…",
-            "Chargement de la carte…",
-            "Cargando mapa…",
-            "Karte wird geladen…",
-        )
-        .into()
-    } else if let Some(at) = preview.position {
-        format!(
-            "{} · {}: {} {} {} ({})",
-            preview.name,
-            tr(
-                "Last position",
-                "Последняя позиция",
-                "Dernière position",
-                "Última posición",
-                "Letzte Position"
-            ),
-            at.block[0],
-            at.block[1],
-            at.block[2],
-            at.dimension.label()
-        )
-    } else {
-        preview.name.clone()
-    };
-    let panel = map_footer(batch.width, batch.height);
-    game.native_fill(batch, panel, 0xdf10151d);
-    let column = prepared
-        .as_ref()
-        .filter(|prepared| prepared.point == point)
-        .and_then(|prepared| prepared.column.as_ref());
-    if let Some([x, z]) = point {
-        let height = column
-            .and_then(|column| {
-                column
-                    .height
-                    .map(|y| format!("  Y {}{y}", if column.approximate { "≈" } else { "" }))
-            })
-            .unwrap_or_default();
-        let nether = nether_coordinates(&view, [x, z]).unwrap_or_default();
-        let position = format!(
-            "{}: X {x}{height}  Z {z}   {nether}",
-            view.dimension.label()
-        );
-        if view.dimension != Dimension::End {
-            dimension_icon(
-                game,
-                batch,
-                Dimension::Nether,
-                [panel[0] + 5., panel[1] + 2.],
-            );
-        }
-        game.map_text(
-            batch,
-            &fit_text(game, &position, panel[2] - 34.),
-            [panel[0] + 25., panel[1] + 5.],
-            0xffffff,
-            true,
-        );
-        let biome = column.and_then(|column| column.biome.as_deref());
-        biome_icon(game, batch, biome, [panel[0] + 5., panel[1] + 18.]);
-        if let Some(biome) = biome {
-            let label = localized_biome(biome);
-            game.map_text(
-                batch,
-                &fit_text(game, &label, panel[2] / 2. - 26.),
-                [panel[0] + 25., panel[1] + 21.],
-                0xffffff,
-                true,
-            );
-        }
-    }
-    game.map_text(
-        batch,
-        &fit_text(game, &footer, panel[2] / 2. - 8.),
-        [panel[0] + panel[2] / 2., panel[1] + 21.],
-        0xbac4d0,
-        true,
-    );
+    let probe = preview.probe();
+    draw_preview_footer(host, draw, preview, view, *point, probe.as_ref());
     if let Some((notice, at)) = &preview.notice
         && at.elapsed() < Duration::from_secs(2)
     {
-        draw_tooltip(game, batch, notice, [12., (batch.height - 80.).max(12.)]);
+        draw_tooltip_sdk(draw, notice, [12., (height - 80.).max(12.)]);
     }
     if let Some(menu) = preview.menu {
         let subtitle = preview
@@ -5952,15 +6305,155 @@ fn draw_preview(game: &Game<'_>, batch: &mut HudBatch, preview: &mut CachePrevie
             .iter()
             .find(|w| Some(waypoint_spot(w)) == menu.waypoint)
             .map(|w| w.name.as_str());
-        draw_context_menu(game, batch, menu, subtitle, &preview_menu_items(menu));
+        draw_context_menu_sdk(host, draw, mouse, menu, subtitle, &preview_menu_items(menu));
     }
-    match preview.form.as_ref() {
-        Some(PreviewForm::Waypoint(form)) => draw_name_panel(game, batch, form),
-        Some(PreviewForm::Coordinates { text, invalid }) => {
-            draw_coordinate_panel(game, batch, text, *invalid)
+    if let Some(menu) = preview.info {
+        let info = preview_information(
+            host,
+            preview.layer(),
+            menu,
+            probe.as_ref().filter(|p| p.point == menu.block),
+        );
+        draw_information_panel_sdk(host, draw, mouse, info, &preview.info_scroll);
+    }
+}
+
+fn draw_preview_footer(
+    host: &dyn ClientHost,
+    draw: &mut dyn DrawContext,
+    preview: &CachePreview,
+    view: &View,
+    point: Option<[i32; 2]>,
+    probe: Option<&PreviewProbe>,
+) {
+    let rect = {
+        let [w, h] = draw.size();
+        preview_footer(w, h)
+    };
+    let [x, y, width, h] = rect;
+    let text_y = y + (h - 9.) / 2.;
+    draw.fill(rect, 0xdf10151d);
+    let status = preview.error.as_deref().or_else(|| {
+        preview.dimensions.is_empty().then(|| {
+            tr(
+                "Loading map…",
+                "Загрузка карты…",
+                "Chargement de la carte…",
+                "Cargando mapa…",
+                "Karte wird geladen…",
+            )
+        })
+    });
+    if let Some(status) = status {
+        draw.text(
+            &fit_text_with(status, (width - 12.).max(0.), |s| draw.text_width(s)),
+            [x + 6., text_y],
+            INFO_MUTED,
+            true,
+        );
+        return;
+    }
+    let Some([block_x, block_z]) = point else {
+        return;
+    };
+
+    // Keep the last resolved biome and LOD marker visible while a mouse move
+    // is in flight. Numeric height and context actions still require an exact hit.
+    let column = probe.and_then(|probe| probe.column.as_ref());
+    let lod = column.is_some_and(|column| column.lod.is_some());
+    let height = probe
+        .filter(|probe| probe.point == [block_x, block_z])
+        .and_then(|probe| probe.column.as_ref())
+        .and_then(|column| column.height)
+        .map_or_else(String::new, |y| {
+            let approx = if lod { "≈" } else { "" };
+            format!("  Y {approx}{y}")
+        });
+    let coordinates = format!("X {block_x}{height}  Z {block_z}");
+    let biome = column.and_then(|column| column.biome.as_deref());
+    let biome_label = biome.map(|biome| localized_biome(host, biome));
+    let biome_space = biome_label
+        .as_ref()
+        .map_or(0., |label| 20. + draw.text_width(label).min(54.));
+
+    let mut right = x + width - 6.;
+    if lod {
+        right -= draw.text_width("LOD") + 10.;
+        draw.text("LOD", [right + 10., text_y], CHUNK_ACCENT, true);
+    }
+    let icon_y = y + (h - 16.) / 2.;
+    dimension_icon_sdk(draw, view.dimension, [x + 6., icon_y]);
+    let mut left = x + 26.;
+    let text = fit_text_with(&coordinates, (right - left).max(0.), |s| draw.text_width(s));
+    draw.text(&text, [left, text_y], INFO_TEXT, true);
+    left += draw.text_width(&text) + 12.;
+
+    if view.dimension == Dimension::Overworld
+        && let Some(nether) = nether_coordinates(view, [block_x, block_z])
+    {
+        let w = draw.text_width(&nether);
+        if left + 20. + w + 12. + biome_space <= right {
+            dimension_icon_sdk(draw, Dimension::Nether, [left, icon_y]);
+            draw.text(&nether, [left + 20., text_y], INFO_MUTED, true);
+            left += 20. + w + 12.;
         }
-        None => {}
     }
+    if let (Some(biome), Some(label)) = (biome, biome_label)
+        && left + 26. <= right
+    {
+        biome_icon_sdk(draw, Some(biome), [left, icon_y]);
+        let label = fit_text_with(&label, right - left - 20., |s| draw.text_width(s));
+        draw.text(&label, [left + 20., text_y], INFO_TEXT, true);
+    }
+}
+
+fn preview_information(
+    host: &dyn ClientHost,
+    layer: Layer,
+    menu: Menu,
+    probe: Option<&PreviewProbe>,
+) -> MapInformation {
+    let column = probe.and_then(|p| p.column.as_ref());
+    let lod = column.and_then(|c| c.lod);
+    let source = match (probe, column) {
+        (None, _) => tr(
+            "Reading cache…",
+            "Чтение кэша…",
+            "Lecture du cache…",
+            "Leyendo la caché…",
+            "Cache wird gelesen…",
+        ),
+        (_, Some(_)) if lod.is_some() => lod_source_label(),
+        (_, Some(_)) => cached_chunk_source(),
+        _ => missing_layer_source(),
+    };
+    let displayed = Menu {
+        height: column.and_then(|c| c.height),
+        height_approximate: lod.is_some(),
+        ..menu
+    };
+    let mut info = MapInformation::new(
+        host,
+        displayed,
+        layer,
+        source,
+        column.and_then(|c| c.biome.as_deref()),
+        lod.is_some(),
+    );
+    if let Some(key) = lod {
+        info.add_lod(host, key, None);
+    }
+    info
+}
+
+fn chunk_information_label() -> &'static str {
+    tr(
+        "Chunk and region information",
+        "Информация о чанке и регионе",
+        "Informations sur le chunk et la région",
+        "Información del chunk y la región",
+        "Chunk- und Regionsinformationen",
+    )
 }
 
 fn preview_menu_items(menu: Menu) -> Vec<(&'static str, MenuAction)> {
@@ -5969,6 +6462,7 @@ fn preview_menu_items(menu: Menu) -> Vec<(&'static str, MenuAction)> {
     } else {
         vec![(create_waypoint_label(), MenuAction::Waypoint)]
     };
+    items.insert(0, (chunk_information_label(), MenuAction::Information));
     items.push((move_view_label(), MenuAction::MoveView));
     items
 }
@@ -5994,24 +6488,23 @@ fn coordinate_buttons(rect: [f32; 4]) -> ([f32; 4], [f32; 4]) {
     )
 }
 
-fn draw_coordinate_panel(game: &Game<'_>, batch: &mut HudBatch, text: &str, invalid: bool) {
-    game.native_fill(batch, [0., 0., batch.width, batch.height], 0x70000000);
-    let rect = name_form_rect(batch.width, batch.height);
-    game.native_fill(batch, rect, 0xf01b2028);
-    game.map_text(
-        batch,
+fn draw_coordinate_panel(draw: &mut dyn DrawContext, text: &str, invalid: bool, mouse: [f32; 2]) {
+    let [width, height] = draw.size();
+    draw.fill([0., 0., width, height], 0x70000000);
+    let rect = name_form_rect(width, height);
+    draw.fill(rect, 0xf01b2028);
+    draw.text(
         move_view_label(),
         [rect[0] + 10., rect[1] + 8.],
-        0xffffff,
+        0xffffffff,
         true,
     );
     let field = [rect[0] + 10., rect[1] + 30., rect[2] - 20., 18.];
-    game.native_fill(batch, field, 0xff0d1117);
-    game.map_text(
-        batch,
+    draw.fill(field, 0xff0d1117);
+    draw.text(
         &format!("{text}_"),
         [field[0] + 4., field[1] + 4.],
-        0xffffff,
+        0xffffffff,
         false,
     );
     let hint = if invalid {
@@ -6031,30 +6524,27 @@ fn draw_coordinate_panel(game: &Game<'_>, batch: &mut HudBatch, text: &str, inva
             "X und Z eingeben, z. B. -120 64",
         )
     };
-    game.map_text(
-        batch,
-        &fit_text(game, hint, rect[2] - 20.),
+    draw.text(
+        &fit_text_with(hint, rect[2] - 20., |s| draw.text_width(s)),
         [rect[0] + 10., rect[1] + 54.],
-        if invalid { 0xff8888 } else { 0xbac4d0 },
+        if invalid { 0xffff8888 } else { 0xffbac4d0 },
         false,
     );
     let (apply, cancel) = coordinate_buttons(rect);
-    button(
-        game,
-        batch,
+    button_sdk(
+        draw,
         ButtonIcon::Move,
         apply,
         move_view_label(),
-        game.cursor(),
+        mouse,
         true,
     );
-    button(
-        game,
-        batch,
+    button_sdk(
+        draw,
         ButtonIcon::Cancel,
         cancel,
         tr("Cancel", "Отмена", "Annuler", "Cancelar", "Abbrechen"),
-        game.cursor(),
+        mouse,
         true,
     );
 }
@@ -6069,7 +6559,7 @@ fn open_preview_coordinates(preview: &mut CachePreview, block: Option<[i32; 2]>)
     runtime::set_text_input(true);
 }
 
-fn finish_preview_form(game: &Game<'_>, preview: &mut CachePreview, save: bool) {
+fn finish_preview_form(controller: &runtime::Controller, preview: &mut CachePreview, save: bool) {
     let Some(form) = preview.form.take() else {
         return;
     };
@@ -6088,7 +6578,6 @@ fn finish_preview_form(game: &Game<'_>, preview: &mut CachePreview, save: bool) 
                     .snap([f64::from(x) + 0.5, f64::from(z) + 0.5]);
             }
             PreviewForm::Waypoint(form) => {
-                let controller = runtime::initialize(game.native_data_dir(runtime::MOD_ID));
                 let changed = if let Some(spot) = form.rename {
                     controller.update_waypoint(
                         &preview.world,
@@ -6100,12 +6589,8 @@ fn finish_preview_form(game: &Game<'_>, preview: &mut CachePreview, save: bool) 
                     )
                 } else if let Some(at) = form.target {
                     let biome = preview
-                        .prepared
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
-                        .filter(|p| p.dimension == at.dimension && p.point == Some([at.x, at.z]))
-                        .and_then(|p| p.column.as_ref()?.biome.as_deref().map(str::to_owned));
+                        .column_at(at.dimension, [at.x, at.z])
+                        .and_then(|column| column.biome.map(|biome| biome.to_string()));
                     controller.add_waypoint(Waypoint {
                         world: preview.world.clone(),
                         dimension: at.dimension,
@@ -6156,7 +6641,7 @@ fn refresh_preview_waypoints(preview: &mut CachePreview, controller: &runtime::C
 }
 
 fn preview_form_press(
-    game: &Game<'_>,
+    controller: &runtime::Controller,
     preview: &mut CachePreview,
     screen: &mod_api::ScreenView<'_>,
 ) {
@@ -6175,30 +6660,30 @@ fn preview_form_press(
         None => return,
     };
     if inside(screen.mouse, save) {
-        finish_preview_form(game, preview, true);
+        finish_preview_form(controller, preview, true);
     } else if inside(screen.mouse, cancel) {
-        finish_preview_form(game, preview, false);
+        finish_preview_form(controller, preview, false);
     }
 }
 
 fn perform_preview_menu(
-    game: &Game<'_>,
+    controller: &runtime::Controller,
     preview: &mut CachePreview,
     menu: Menu,
     action: MenuAction,
 ) {
     preview.menu = None;
-    let controller = runtime::initialize(game.native_data_dir(runtime::MOD_ID));
     match action {
+        MenuAction::Information => {
+            preview.info = Some(menu);
+            preview.info_scroll = Default::default();
+            preview.dragging = false;
+        }
         MenuAction::MoveView => open_preview_coordinates(preview, Some(menu.block)),
         MenuAction::Waypoint => {
             let y = preview
-                .prepared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .filter(|p| p.dimension == menu.dimension && p.point == Some(menu.block))
-                .and_then(|p| p.column.as_ref()?.height)
+                .column_at(menu.dimension, menu.block)
+                .and_then(|column| column.height)
                 .or(menu.height)
                 .or_else(|| {
                     preview
@@ -6251,20 +6736,28 @@ fn perform_preview_menu(
 }
 
 fn cache_frontend_press(
-    game: &Game<'_>,
+    controller: &runtime::Controller,
+    host: &dyn ClientHost,
     state: &mut State,
     screen: &mod_api::ScreenView<'_>,
     button: i32,
-    canceled: &mut bool,
 ) {
     let Some(preview) = &mut state.caches.preview else {
-        cache_press(game, state, screen, button, canceled);
+        cache_press(controller, state, screen, button);
         return;
     };
-    *canceled = true;
+    if preview.info.is_some() {
+        let rect = information_rect(screen.rect[2], screen.rect[3]);
+        if button == 0
+            && (!inside(screen.mouse, rect) || inside(screen.mouse, information_close(rect)))
+        {
+            preview.info = None;
+        }
+        return;
+    }
     if preview.form.is_some() {
         if button == 0 {
-            preview_form_press(game, preview, screen);
+            preview_form_press(controller, preview, screen);
         }
         return;
     }
@@ -6285,7 +6778,7 @@ fn cache_frontend_press(
             1.,
         );
         if let Some(waypoint) = waypoint_hit(
-            game,
+            host,
             &preview.waypoints,
             &preview.waypoint_labels,
             &view,
@@ -6294,15 +6787,11 @@ fn cache_frontend_press(
         ) {
             preview.menu = Some(waypoint_context(waypoint, screen.mouse));
         } else if let Some(block) = hovered_block(&view, rect, screen.mouse) {
-            let prepared = preview.prepared.lock().unwrap_or_else(|e| e.into_inner());
-            let column = prepared
-                .as_ref()
-                .filter(|p| p.dimension == view.dimension && p.point == Some(block))
-                .and_then(|p| p.column.as_ref());
+            let column = preview.column_at(view.dimension, block);
             preview.menu = Some(Menu {
                 block,
-                height: column.and_then(|column| column.height),
-                height_approximate: column.is_some_and(|c| c.approximate),
+                height: column.as_ref().and_then(|column| column.height),
+                height_approximate: column.as_ref().is_some_and(|c| c.lod.is_some()),
                 fluid: None,
                 dimension: view.dimension,
                 at: screen.mouse,
@@ -6322,13 +6811,13 @@ fn cache_frontend_press(
             .iter()
             .find(|w| Some(waypoint_spot(w)) == menu.waypoint)
             .map(|w| w.name.as_str());
-        let (_, rows) = menu_layout(game, [width, height], menu, subtitle, &items);
+        let (_, rows) = menu_layout(host, [width, height], menu, subtitle, &items);
         if let Some(((_, action), _)) = items
             .iter()
             .zip(rows)
             .find(|(_, row)| inside(screen.mouse, *row))
         {
-            perform_preview_menu(game, preview, menu, *action);
+            perform_preview_menu(controller, preview, menu, *action);
         }
         return;
     }
@@ -6361,19 +6850,21 @@ fn cache_frontend_press(
     preview.dragging = !over_preview_controls(screen.mouse, screen.rect[2], screen.rect[3]);
 }
 
-fn show_cache_manager(game: &Game<'_>, state: &mut State) {
+fn show_cache_manager(controller: &runtime::Controller, state: &mut State) {
     state.set_mode(Mode::Caches);
     state.menu = None;
     state.info = None;
     state.name_form = None;
     state.caches.scrollbar_grab = None;
     state.caches.preview = None;
+    state.caches.displayed = None;
     state.caches.confirm = None;
     state.caches.confirm_delete = None;
     runtime::set_text_input(false);
-    refresh_cache_catalog(game);
+    refresh_cache_catalog(controller);
 }
 pub(super) fn open_cache_manager(game: &mut Game<'_>) {
+    let controller = runtime::initialize(game.native_data_dir(runtime::MOD_ID));
     if game.title.is_some() {
         if game.screen == super::Screen::Options {
             game.settings.save(&Game::options_path());
@@ -6391,7 +6882,7 @@ pub(super) fn open_cache_manager(game: &mut Game<'_>) {
         game.pad_clear_focus();
         let mut state = state();
         state.caches.title_open = true;
-        show_cache_manager(game, &mut state);
+        show_cache_manager(controller, &mut state);
         return;
     }
     if game.native_player().is_none() {
@@ -6402,13 +6893,12 @@ pub(super) fn open_cache_manager(game: &mut Game<'_>) {
         game.screen = super::Screen::Playing;
     }
     if game.mod_screen_open(runtime::MOD_ID) {
-        show_cache_manager(game, &mut state());
+        show_cache_manager(controller, &mut state());
     }
 }
 fn update_cache_ui(game: &Game<'_>, state: &mut State) {
-    let snapshot = runtime::initialize(game.native_data_dir(runtime::MOD_ID))
-        .caches
-        .snapshot();
+    let controller = runtime::initialize(game.native_data_dir(runtime::MOD_ID));
+    let snapshot = controller.caches.snapshot();
     if state.caches.catalog_revision != snapshot.revision {
         state.caches.catalog_revision = snapshot.revision;
         let file = runtime::container::world_path(std::path::Path::new(""), &state.world);
@@ -6445,7 +6935,7 @@ fn update_cache_ui(game: &Game<'_>, state: &mut State) {
                     Err(error) => runtime::localize_message(&error),
                 });
                 state.caches.deleting = false;
-                refresh_cache_catalog(game);
+                refresh_cache_catalog(controller);
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 state.caches.operation = None;
@@ -6502,91 +6992,23 @@ fn update_cache_ui(game: &Game<'_>, state: &mut State) {
                 .or_insert_with(|| super::minimap_pages::create(64, 64, (**pixels).clone()));
         }
     }
+    state.caches.displayed = Some(snapshot);
 }
-fn draw_cache_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
-    let snapshot = runtime::initialize(game.native_data_dir(runtime::MOD_ID))
+fn draw_cache_background(game: &Game<'_>, batch: &mut HudBatch, state: &mut State) {
+    let controller = runtime::initialize(game.native_data_dir(runtime::MOD_ID));
+    let snapshot = state
         .caches
-        .snapshot();
-    game.native_fill(batch, [0., 0., batch.width, batch.height], 0xf0181b20);
-    let title = cache_text(
-        game,
-        tr(
-            "Map caches",
-            "Кеши карт",
-            "Caches des cartes",
-            "Cachés de mapas",
-            "Karten-Caches",
-        ),
-        (batch.width - 166.).max(1.),
-    );
-    game.map_text(batch, &title, [12., 14.], 0xffffff, true);
-    button(
-        game,
-        batch,
-        ButtonIcon::Refresh,
-        [batch.width - 92., 10., 80., 18.],
-        tr(
-            "Refresh",
-            "Обновить",
-            "Actualiser",
-            "Actualizar",
-            "Aktualisieren",
-        ),
-        game.cursor(),
-        !snapshot.loading && state.caches.operation.is_none(),
-    );
-    let start = state.caches.scroll.offset(
-        snapshot
-            .entries
-            .len()
-            .saturating_sub(cache_rows(batch.height)),
-    );
-    for forwards in [false, true] {
-        button(
-            game,
-            batch,
-            if forwards {
-                ButtonIcon::Next
-            } else {
-                ButtonIcon::Previous
-            },
-            cache_page_button(batch.width, forwards),
-            "",
-            game.cursor(),
-            if forwards {
-                start + cache_rows(batch.height) < snapshot.entries.len()
-            } else {
-                start > 0
-            },
-        );
-    }
-    let track = cache_scrollbar(batch.width, batch.height);
-    let bar = runtime::ListScrollbar::new(
-        track[1],
-        track[3],
-        cache_rows(batch.height),
-        snapshot.entries.len(),
-        start,
-    );
-    game.native_fill(batch, track, 0xff232c35);
-    game.native_fill(
-        batch,
-        [track[0], bar.thumb_top, track[2], bar.thumb_height],
-        if bar.max_row == 0 {
-            0xff46515c
-        } else if state.caches.scrollbar_grab.is_some() || inside(game.cursor(), track) {
-            0xffc0d6eb
-        } else {
-            0xff8b9bab
-        },
-    );
-    for (i, entry) in snapshot
-        .entries
-        .iter()
-        .skip(start)
-        .take(cache_rows(batch.height))
-        .enumerate()
-    {
+        .displayed
+        .clone()
+        .unwrap_or_else(|| controller.caches.snapshot());
+    let [width, height] = [batch.width, batch.height];
+    game.native_fill(batch, [0., 0., width, height], 0xf0181b20);
+    let rows = cache_rows(height);
+    let start = state
+        .caches
+        .scroll
+        .offset(snapshot.entries.len().saturating_sub(rows));
+    for (i, entry) in snapshot.entries.iter().skip(start).take(rows).enumerate() {
         let row = cache_row(batch.width, i);
         game.native_fill(
             batch,
@@ -6610,10 +7032,94 @@ fn draw_cache_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
                     [x, y + 32., 0., 64.],
                 ],
             );
+        }
+    }
+    state.caches.displayed = Some(snapshot);
+}
+
+fn draw_cache_catalog(draw: &mut dyn DrawContext, state: &State, mouse: [f32; 2]) {
+    let Some(snapshot) = &state.caches.displayed else {
+        return;
+    };
+    let [width, height] = draw.size();
+    let title = cache_text(
+        draw,
+        tr(
+            "Map caches",
+            "Кеши карт",
+            "Caches des cartes",
+            "Cachés de mapas",
+            "Karten-Caches",
+        ),
+        (width - 166.).max(1.),
+    );
+    draw.text(&title, [12., 14.], 0xffffffff, true);
+    button_sdk(
+        draw,
+        ButtonIcon::Refresh,
+        [width - 92., 10., 80., 18.],
+        tr(
+            "Refresh",
+            "Обновить",
+            "Actualiser",
+            "Actualizar",
+            "Aktualisieren",
+        ),
+        mouse,
+        !snapshot.loading && state.caches.operation.is_none(),
+    );
+    let start = state
+        .caches
+        .scroll
+        .offset(snapshot.entries.len().saturating_sub(cache_rows(height)));
+    for forwards in [false, true] {
+        button_sdk(
+            draw,
+            if forwards {
+                ButtonIcon::Next
+            } else {
+                ButtonIcon::Previous
+            },
+            cache_page_button(width, forwards),
+            "",
+            mouse,
+            if forwards {
+                start + cache_rows(height) < snapshot.entries.len()
+            } else {
+                start > 0
+            },
+        );
+    }
+    let track = cache_scrollbar(width, height);
+    let bar = runtime::ListScrollbar::new(
+        track[1],
+        track[3],
+        cache_rows(height),
+        snapshot.entries.len(),
+        start,
+    );
+    draw.fill(track, 0xff232c35);
+    draw.fill(
+        [track[0], bar.thumb_top, track[2], bar.thumb_height],
+        if bar.max_row == 0 {
+            0xff46515c
+        } else if state.caches.scrollbar_grab.is_some() || inside(mouse, track) {
+            0xffc0d6eb
         } else {
-            game.native_fill(batch, [row[0] + 6., row[1] + 6., 32., 32.], 0xff506846);
-            game.map_text(
-                batch,
+            0xff8b9bab
+        },
+    );
+    for (i, entry) in snapshot
+        .entries
+        .iter()
+        .skip(start)
+        .take(cache_rows(height))
+        .enumerate()
+    {
+        let row = cache_row(width, i);
+        if !state.caches.icons.contains_key(&entry.file) {
+            draw.fill([row[0] + 6., row[1] + 6., 32., 32.], 0xff506846);
+            draw.text(
                 if entry
                     .world
                     .as_ref()
@@ -6624,14 +7130,14 @@ fn draw_cache_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
                     tr("W", "М", "M", "M", "W")
                 },
                 [row[0] + 18., row[1] + 18.],
-                0xffffff,
+                0xffffffff,
                 true,
             );
         }
-        let title = cache_text(game, &entry.name, row[2] - 52.);
-        game.map_text(batch, &title, [row[0] + 44., row[1] + 4.], 0xffffff, false);
+        let title = cache_text(draw, &entry.name, row[2] - 52.);
+        draw.text(&title, [row[0] + 44., row[1] + 4.], 0xffffffff, false);
         let detail = cache_text(
-            game,
+            draw,
             &localized_format!(
                 "{:.2} MiB · {} · {}",
                 "{:.2} МиБ · {} · {}",
@@ -6644,29 +7150,21 @@ fn draw_cache_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
             ),
             row[2] - 52.,
         );
-        game.map_text(
-            batch,
-            &detail,
-            [row[0] + 44., row[1] + 17.],
-            0xbac4d0,
-            false,
-        );
-        let label = cache_text(game, cache_status(&entry.compatibility), row[2] - 52.);
-        game.map_text(
-            batch,
+        draw.text(&detail, [row[0] + 44., row[1] + 17.], 0xffbac4d0, false);
+        let label = cache_text(draw, cache_status(&entry.compatibility), row[2] - 52.);
+        draw.text(
             &label,
             [row[0] + 44., row[1] + 30.],
             if entry.compatibility == runtime::container::Compatibility::Current {
-                0x9fc792
+                0xff9fc792
             } else {
-                0xffd24a
+                0xffffd24a
             },
             false,
         );
     }
     if snapshot.entries.is_empty() {
-        game.map_text(
-            batch,
+        draw.text(
             tr(
                 "No map cache files",
                 "Файлов кеша карт нет",
@@ -6675,7 +7173,7 @@ fn draw_cache_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
                 "Keine Karten-Caches",
             ),
             [12., 46.],
-            0xbac4d0,
+            0xffbac4d0,
             false,
         );
     }
@@ -6686,7 +7184,7 @@ fn draw_cache_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
         .find(|e| Some(&e.file) == state.caches.selected.as_ref());
     if let Some(entry) = selected {
         let identity = cache_text(
-            game,
+            draw,
             &format!(
                 "{} · {}",
                 cache_kind(entry.world.as_deref()),
@@ -6696,9 +7194,9 @@ fn draw_cache_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
                     .and_then(|w| w.split_once(':').map(|(_, id)| id))
                     .unwrap_or(&entry.file)
             ),
-            batch.width - 24.,
+            width - 24.,
         );
-        game.map_text(batch, &identity, [12., batch.height - 73.], 0xbac4d0, false);
+        draw.text(&identity, [12., height - 73.], 0xffbac4d0, false);
     }
     let can_rebuild = selected.is_some_and(|e| {
         e.world.is_some()
@@ -6708,11 +7206,10 @@ fn draw_cache_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
                     | runtime::container::Compatibility::RebuildImages
             )
     });
-    button(
-        game,
-        batch,
+    button_sdk(
+        draw,
         ButtonIcon::Refresh,
-        cache_footer(batch.width, batch.height, 0),
+        cache_footer(width, height, 0),
         if state.caches.confirm.is_some() {
             tr(
                 "Confirm rebuild",
@@ -6730,7 +7227,7 @@ fn draw_cache_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
                 "Neu aufbauen",
             )
         },
-        game.cursor(),
+        mouse,
         can_rebuild && !busy,
     );
     for (index, label, enabled) in [
@@ -6759,11 +7256,10 @@ fn draw_cache_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
         ),
         (3, tr("Back", "Назад", "Retour", "Atrás", "Zurück"), true),
     ] {
-        let rect = cache_footer(batch.width, batch.height, index);
-        let label = cache_text(game, label, rect[2] - 4.);
-        button(
-            game,
-            batch,
+        let rect = cache_footer(width, height, index);
+        let label = cache_text(draw, label, rect[2] - 4.);
+        button_sdk(
+            draw,
             [
                 ButtonIcon::Refresh,
                 ButtonIcon::View,
@@ -6772,7 +7268,7 @@ fn draw_cache_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
             ][index],
             rect,
             &label,
-            game.cursor(),
+            mouse,
             enabled,
         );
     }
@@ -6815,8 +7311,8 @@ fn draw_cache_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
                 "Mausrad / ‹ › zum Blättern. Cache zum Neuaufbau der Bilder auswählen",
             )
         });
-    let message = cache_text(game, message, batch.width - 24.);
-    game.map_text(batch, &message, [12., batch.height - 29.], 0xffd24a, false);
+    let message = cache_text(draw, message, width - 24.);
+    draw.text(&message, [12., height - 29.], 0xffffd24a, false);
     let count = localized_format!(
         "Caches: {}–{} / {}{}",
         "Кеши: {}–{} / {}{}",
@@ -6828,25 +7324,24 @@ fn draw_cache_screen(game: &Game<'_>, batch: &mut HudBatch, state: &State) {
         } else {
             start + 1
         },
-        (start + cache_rows(batch.height)).min(snapshot.entries.len()),
+        (start + cache_rows(height)).min(snapshot.entries.len()),
         snapshot.entries.len(),
         if snapshot.truncated { "+" } else { "" }
     );
-    game.map_text(batch, &count, [12., batch.height - 15.], 0xbac4d0, false);
+    draw.text(&count, [12., height - 15.], 0xffbac4d0, false);
 }
 fn cache_press(
-    game: &Game<'_>,
+    controller: &runtime::Controller,
     state: &mut State,
     screen: &mod_api::ScreenView<'_>,
     button_id: i32,
-    canceled: &mut bool,
 ) {
-    *canceled = true;
     if button_id != 0 {
         return;
     }
-    let controller = runtime::initialize(game.native_data_dir(runtime::MOD_ID));
-    let snapshot = controller.caches.snapshot();
+    let Some(snapshot) = state.caches.displayed.clone() else {
+        return;
+    };
     state.caches.scrollbar_grab = None;
     let max = snapshot
         .entries
@@ -6900,13 +7395,15 @@ fn cache_press(
         close_cache_manager(state);
         return;
     }
-    if snapshot.loading || state.caches.operation.is_some() {
+    let current = controller.caches.snapshot();
+    if snapshot.revision != current.revision || current.loading || state.caches.operation.is_some()
+    {
         return;
     }
     if inside(screen.mouse, [screen.rect[2] - 92., 10., 80., 18.]) {
         state.caches.confirm = None;
         state.caches.confirm_delete = None;
-        refresh_cache_catalog(game);
+        refresh_cache_catalog(controller);
         return;
     }
     for index in [1, 2] {
@@ -6933,7 +7430,7 @@ fn cache_press(
                 runtime::container::Compatibility::Current
                     | runtime::container::Compatibility::RebuildImages
             ) {
-                match open_preview(game, entry) {
+                match open_preview(controller, entry, state.saved_style.clone()) {
                     Ok(preview) => state.caches.preview = Some(preview),
                     Err(error) => state.caches.message = Some(runtime::localize_message(&error)),
                 }
@@ -7031,6 +7528,7 @@ pub(super) fn covers_world(game: &Game<'_>) -> bool {
 }
 
 pub(super) fn screen(game: &Game<'_>, batch: &mut HudBatch, screen: &mod_api::ScreenView<'_>) {
+    install_sdk_screen_frontend();
     apply_sdk_lifecycle(game);
     if !game.map_on(runtime::MOD_ID) {
         return;
@@ -7038,20 +7536,19 @@ pub(super) fn screen(game: &Game<'_>, batch: &mut HudBatch, screen: &mod_api::Sc
     if game.title.is_some() {
         runtime::set_language(&horizon_client::lang::code());
         let mut state = state();
+        if state.caches.title_open {
+            update_surface_palette(game, &mut state);
+            let style = SavedMapStyle::for_saved_world(game, &state);
+            if let Some(slot) = &state.saved_style {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = style;
+            } else {
+                state.saved_style = Some(Arc::new(Mutex::new(style)));
+            }
+        }
         if screen.id == "title" {
             if state.caches.title_open {
                 update_cache_ui(game, &mut state);
                 draw_cache_frontend(game, batch, &mut state);
-            } else {
-                button(
-                    game,
-                    batch,
-                    ButtonIcon::Cache,
-                    title_cache_button(batch.width),
-                    cache_title(),
-                    game.cursor(),
-                    true,
-                );
             }
         } else if state.caches.title_open {
             close_cache_manager(&mut state);
@@ -7064,13 +7561,55 @@ pub(super) fn screen(game: &Game<'_>, batch: &mut HudBatch, screen: &mod_api::Sc
     let mut state = state();
     match state.mode {
         Mode::Map => draw_map_screen(game, batch, &state),
-        Mode::Waypoints => draw_waypoints_screen(game, batch, &state),
+        Mode::Waypoints => {}
+        Mode::Name => match state.name_form.as_ref().map(|form| form.background) {
+            Some(Mode::Map) => draw_map_screen(game, batch, &state),
+            Some(Mode::Caches) => draw_cache_background(game, batch, &mut state),
+            _ => {}
+        },
+        Mode::Caches => draw_cache_frontend(game, batch, &mut state),
+    }
+}
+
+fn draw_sdk_screen(
+    controller: &runtime::Controller,
+    host: &dyn ClientHost,
+    draw: &mut dyn DrawContext,
+    screen: &mod_api::ScreenView<'_>,
+    title: bool,
+) {
+    let state = state();
+    if title && !state.caches.title_open {
+        return;
+    }
+    match state.mode {
+        Mode::Waypoints => draw_waypoints_screen(host, draw, controller, &state, screen.mouse),
         Mode::Name => {
-            if let Some(form) = state.name_form.as_ref() {
-                draw_name_form(game, batch, &state, form);
+            if let Some(form) = &state.name_form {
+                if form.background == Mode::Waypoints {
+                    draw_waypoints_screen(host, draw, controller, &state, screen.mouse);
+                }
+                draw_name_panel(draw, form, screen.mouse);
             }
         }
-        Mode::Caches => draw_cache_frontend(game, batch, &mut state),
+        Mode::Caches => {
+            if let Some(preview) = &state.caches.preview {
+                draw_preview_controls(host, draw, preview, screen.mouse);
+                match &preview.form {
+                    Some(PreviewForm::Waypoint(form)) => draw_name_panel(draw, form, screen.mouse),
+                    Some(PreviewForm::Coordinates { text, invalid }) => {
+                        draw_coordinate_panel(draw, text, *invalid, screen.mouse);
+                    }
+                    None => {}
+                }
+            } else {
+                draw_cache_catalog(draw, &state, screen.mouse);
+            }
+        }
+        Mode::Map => {}
+    }
+    if let Some(dialog) = &state.share {
+        draw_share(draw, dialog, screen.mouse);
     }
 }
 
@@ -7080,58 +7619,248 @@ pub(super) fn press(
     button: i32,
     canceled: &mut bool,
 ) {
-    if game.title.is_some() && screen.id == "title" && game.map_on(runtime::MOD_ID) {
-        let mut state = state();
-        if state.caches.title_open {
-            cache_frontend_press(game, &mut state, screen, button, canceled);
-        } else if button == 0 && inside(screen.mouse, title_cache_button(screen.rect[2])) {
-            state.caches.title_open = true;
-            show_cache_manager(game, &mut state);
-            *canceled = true;
-        }
-        return;
-    }
     if game.mod_screen() != Some(runtime::MOD_ID) || !game.map_on(runtime::MOD_ID) {
         return;
     }
-    let chosen = game.map_key(
-        runtime::MOD_ID,
-        runtime::WORLD_MAP_KEY,
-        runtime::WORLD_MAP_DEFAULT,
-    );
+    let mut state = state();
+    if state.mode == Mode::Map
+        && state.share.is_none()
+        && state.info.is_none()
+        && !inside(screen.mouse, cache_map_button(screen.rect[2]))
+        && !is_map_binding(game, button)
+    {
+        map_press(game, &mut state, screen, button, canceled);
+    }
+}
+
+fn is_map_binding(host: &dyn ClientHost, button: i32) -> bool {
     let mouse = match button {
         0 => "key.mouse.left",
         1 => "key.mouse.right",
         2 => "key.mouse.middle",
-        _ => "",
+        _ => return false,
     };
-    if chosen == mouse {
-        state().close = true;
-        *canceled = true;
-        return;
-    }
+    let binding = host.mod_key(runtime::MOD_ID, runtime::WORLD_MAP_KEY);
+    binding
+        .as_ref()
+        .map_or(runtime::WORLD_MAP_DEFAULT, |(key, _)| key)
+        == mouse
+}
+
+fn sdk_press(
+    controller: &runtime::Controller,
+    host: &dyn ClientHost,
+    screen: &mod_api::ScreenView<'_>,
+    title: bool,
+    button: i32,
+) -> bool {
     let mut state = state();
+    if title {
+        if !state.caches.title_open {
+            return false;
+        }
+        cache_frontend_press(controller, host, &mut state, screen, button);
+        return true;
+    }
+    if state.share.is_some() {
+        share_press(&mut state, screen, button);
+        return true;
+    }
+    if is_map_binding(host, button) {
+        state.close = true;
+        return true;
+    }
     if state.info.is_some() {
         if button == 0 {
             let rect = information_rect(screen.rect[2], screen.rect[3]);
-            let close = [
-                rect[0] + rect[2] - 82.0,
-                rect[1] + rect[3] - 24.0,
-                72.0,
-                18.0,
-            ];
-            if !inside(screen.mouse, rect) || inside(screen.mouse, close) {
+            if !inside(screen.mouse, rect) || inside(screen.mouse, information_close(rect)) {
                 state.info = None;
             }
         }
-        *canceled = true;
+        return true;
+    }
+    if state.mode == Mode::Map && inside(screen.mouse, cache_map_button(screen.rect[2])) {
+        if button == 0 {
+            show_cache_manager(controller, &mut state);
+        }
+        return true;
+    }
+    let mut handled = false;
+    match state.mode {
+        Mode::Map => {}
+        Mode::Waypoints => {
+            waypoint_press(controller, host, &mut state, screen, button, &mut handled)
+        }
+        Mode::Name => name_press(controller, host, &mut state, screen, button, &mut handled),
+        Mode::Caches => {
+            cache_frontend_press(controller, host, &mut state, screen, button);
+            handled = true;
+        }
+    }
+    handled
+}
+
+struct ShareDialog {
+    message: String,
+    players: Vec<String>,
+    scroll: runtime::ListScroll,
+}
+
+impl ShareDialog {
+    fn panel([width, height]: [f32; 2]) -> [f32; 4] {
+        let panel_width = (width - 20.).clamp(1., 350.);
+        let panel_height = (height - 16.).clamp(1., 266.);
+        [
+            (width - panel_width) / 2.,
+            (height - panel_height) / 2.,
+            panel_width,
+            panel_height,
+        ]
+    }
+
+    fn visible_rows(panel: [f32; 4]) -> usize {
+        ((panel[3] - 106.) / 20.).floor().max(0.) as usize
+    }
+
+    fn row(panel: [f32; 4], y: f32) -> [f32; 4] {
+        [panel[0] + 10., y, (panel[2] - 20.).max(1.), 18.]
+    }
+
+    fn all(panel: [f32; 4]) -> [f32; 4] {
+        Self::row(panel, panel[1] + 40.)
+    }
+
+    fn player(panel: [f32; 4], row: usize) -> [f32; 4] {
+        Self::row(panel, panel[1] + 64. + row as f32 * 20.)
+    }
+
+    fn cancel(panel: [f32; 4]) -> [f32; 4] {
+        Self::row(panel, panel[1] + panel[3] - 25.)
+    }
+
+    fn visible_players(&self, panel: [f32; 4]) -> impl Iterator<Item = &String> {
+        let rows = Self::visible_rows(panel);
+        let offset = self.scroll.offset(self.players.len().saturating_sub(rows));
+        self.players.iter().skip(offset).take(rows)
+    }
+}
+
+fn open_share(host: &dyn ClientHost, state: &mut State, message: String) {
+    if state.world.is_empty() {
         return;
     }
-    match state.mode {
-        Mode::Map => map_press(game, &mut state, screen, button, canceled),
-        Mode::Waypoints => waypoint_press(game, &mut state, screen, button, canceled),
-        Mode::Name => name_press(game, &mut state, screen, button, canceled),
-        Mode::Caches => cache_frontend_press(game, &mut state, screen, button, canceled),
+    state.dragging = false;
+    state.share = Some(ShareDialog {
+        message,
+        players: sharing::recipients(host),
+        scroll: runtime::ListScroll::default(),
+    });
+    runtime::set_text_input(true);
+}
+
+fn share_waypoint(host: &dyn ClientHost, state: &mut State, point: &Waypoint) {
+    open_share(
+        host,
+        state,
+        runtime::waypoint_chat::SharedWaypoint::from_waypoint(point).encode(),
+    );
+}
+
+fn close_share(state: &mut State) {
+    state.share = None;
+    runtime::set_text_input(false);
+}
+
+fn draw_share(draw: &mut dyn DrawContext, dialog: &ShareDialog, mouse: [f32; 2]) {
+    let size = draw.size();
+    draw.fill([0., 0., size[0], size[1]], 0x82000000);
+    let panel = ShareDialog::panel(size);
+    draw.fill(panel, 0xff1b2430);
+    let title = tr(
+        "Send to…",
+        "Кому отправить…",
+        "Envoyer à…",
+        "Enviar a…",
+        "Senden an…",
+    );
+    draw.text(title, [panel[0] + 10., panel[1] + 9.], 0xffffffff, true);
+    let message = fit_text_with(&dialog.message, (panel[2] - 20.).max(1.), |text| {
+        draw.text_width(text)
+    });
+    draw.text(
+        &message,
+        [panel[0] + 10., panel[1] + 24.],
+        INFO_MUTED,
+        false,
+    );
+    button_sdk(
+        draw,
+        ButtonIcon::Copy,
+        ShareDialog::all(panel),
+        tr(
+            "All players",
+            "Всем игрокам",
+            "Tous les joueurs",
+            "Todos los jugadores",
+            "Alle Spieler",
+        ),
+        mouse,
+        true,
+    );
+    for (row, name) in dialog.visible_players(panel).enumerate() {
+        button_sdk(
+            draw,
+            ButtonIcon::Copy,
+            ShareDialog::player(panel, row),
+            name,
+            mouse,
+            true,
+        );
+    }
+    let rows = ShareDialog::visible_rows(panel);
+    if rows > 0 && dialog.players.len() > rows {
+        let track_height = rows as f32 * 20. - 2.;
+        let max = dialog.players.len() - rows;
+        let track = runtime::ListScrollbar::new(
+            panel[1] + 64.,
+            track_height,
+            rows,
+            dialog.players.len(),
+            dialog.scroll.offset(max),
+        );
+        let x = panel[0] + panel[2] - 6.;
+        draw.fill([x, panel[1] + 64., 2., track_height], 0xff232c35);
+        draw.fill([x, track.thumb_top, 2., track.thumb_height], 0xff8b9bab);
+    }
+    button_sdk(
+        draw,
+        ButtonIcon::Cancel,
+        ShareDialog::cancel(panel),
+        tr("Cancel", "Отмена", "Annuler", "Cancelar", "Abbrechen"),
+        mouse,
+        true,
+    );
+}
+
+fn share_press(state: &mut State, screen: &mod_api::ScreenView<'_>, button: i32) {
+    if button != 0 {
+        return;
+    }
+    let Some(dialog) = &state.share else { return };
+    let panel = ShareDialog::panel([screen.rect[2], screen.rect[3]]);
+    if inside(screen.mouse, ShareDialog::cancel(panel)) {
+        close_share(state);
+        return;
+    }
+    let recipient = dialog
+        .visible_players(panel)
+        .enumerate()
+        .find_map(|(row, name)| {
+            inside(screen.mouse, ShareDialog::player(panel, row)).then_some(name.as_str())
+        });
+    if recipient.is_some() || inside(screen.mouse, ShareDialog::all(panel)) {
+        sharing::queue(&state.world, dialog.message.clone(), recipient);
+        close_share(state);
     }
 }
 
@@ -7142,13 +7871,6 @@ fn map_press(
     button: i32,
     canceled: &mut bool,
 ) {
-    if inside(screen.mouse, cache_map_button(screen.rect[2])) {
-        if button == 0 {
-            show_cache_manager(game, state);
-        }
-        *canceled = true;
-        return;
-    }
     if state.menu.is_none() && over_map_controls(screen.mouse, screen.rect[2], screen.rect[3]) {
         if button == 0 {
             for (i, dimension) in Dimension::ALL.into_iter().enumerate() {
@@ -7307,7 +8029,8 @@ fn menu_target_at(
 }
 
 fn waypoint_press(
-    game: &Game<'_>,
+    controller: &runtime::Controller,
+    host: &dyn ClientHost,
     state: &mut State,
     screen: &mod_api::ScreenView<'_>,
     button: i32,
@@ -7319,17 +8042,17 @@ fn waypoint_press(
     let create = [screen.rect[2] - 260.0, 6.0, 120.0, 18.0];
     let back = [screen.rect[2] - 132.0, 6.0, 120.0, 18.0];
     if inside(screen.mouse, create) {
-        let Some(player) = game.native_player() else {
+        let Some([x, y, z]) = host.local_player().and_then(|p| p.entity().position(host)) else {
             return;
         };
         state.name_form = Some(NameForm {
             text: default_waypoint_name(state),
             color: default_waypoint_color(state),
             target: Some(Target {
-                dimension: Dimension::from_id(player.dimension),
-                x: player.x.floor() as i32,
-                y: player.y.floor() as i32,
-                z: player.z.floor() as i32,
+                dimension: Dimension::from_id(host.dimension()),
+                x: x.floor() as i32,
+                y: y.floor() as i32,
+                z: z.floor() as i32,
             }),
             rename: None,
             background: Mode::Waypoints,
@@ -7349,7 +8072,7 @@ fn waypoint_press(
             && inside(screen.mouse, waypoint_3d_rect(row))
             && let Some(waypoint) = state.waypoints.get(index)
         {
-            runtime::initialize(game.native_data_dir(runtime::MOD_ID)).set_waypoint_3d(
+            controller.set_waypoint_3d(
                 &state.world,
                 waypoint.dimension,
                 waypoint.x,
@@ -7369,11 +8092,21 @@ fn waypoint_press(
             return;
         }
     }
-    let [rename, delete, show] = waypoint_actions(screen.rect[2], screen.rect[3]);
+    let [rename, delete, show, share] = waypoint_actions(screen.rect[2], screen.rect[3]);
+    if inside(screen.mouse, share) {
+        if let Some(point) = state
+            .waypoint_selected
+            .and_then(|index| state.waypoints.get(index))
+            .cloned()
+        {
+            share_waypoint(host, state, &point);
+        }
+        *canceled = true;
+        return;
+    }
     if inside(screen.mouse, show) {
         if let Some(dimension) = show_selected_waypoint(state) {
-            runtime::initialize(game.native_data_dir(runtime::MOD_ID))
-                .choose_dimension(true, dimension);
+            controller.choose_dimension(true, dimension);
         }
         *canceled = true;
         return;
@@ -7402,12 +8135,7 @@ fn waypoint_press(
         && let Some(index) = state.waypoint_selected
         && let Some(waypoint) = state.waypoints.get(index).cloned()
     {
-        runtime::initialize(game.native_data_dir(runtime::MOD_ID)).remove_waypoint(
-            &state.world,
-            waypoint.dimension,
-            waypoint.x,
-            waypoint.z,
-        );
+        controller.remove_waypoint(&state.world, waypoint.dimension, waypoint.x, waypoint.z);
         state.notice = Some((
             tr(
                 "Waypoint deleted",
@@ -7425,7 +8153,8 @@ fn waypoint_press(
 }
 
 fn name_press(
-    game: &Game<'_>,
+    controller: &runtime::Controller,
+    host: &dyn ClientHost,
     state: &mut State,
     screen: &mod_api::ScreenView<'_>,
     button: i32,
@@ -7446,7 +8175,7 @@ fn name_press(
     }
     let (save, cancel) = name_form_buttons(rect);
     if inside(screen.mouse, save) {
-        save_name(game, state);
+        save_name(host, controller, state);
         *canceled = true;
     } else if inside(screen.mouse, cancel) {
         cancel_name(state);
@@ -7454,11 +8183,10 @@ fn name_press(
     }
 }
 
-fn save_name(game: &Game<'_>, state: &mut State) {
+fn save_name(host: &dyn mod_api::ClientHost, controller: &runtime::Controller, state: &mut State) {
     let Some(form) = state.name_form.take() else {
         return;
     };
-    let controller = runtime::initialize(game.native_data_dir(runtime::MOD_ID));
     if let Some(rename) = form.rename {
         controller.update_waypoint(
             &state.world,
@@ -7480,7 +8208,7 @@ fn save_name(game: &Game<'_>, state: &mut State) {
             Instant::now(),
         ));
     } else if let Some(target) = form.target {
-        let biome = known_biome(game, target.dimension, [target.x, target.y, target.z]);
+        let biome = biome_at(host, target.dimension, [target.x, target.y, target.z]);
         let saved = controller.add_waypoint(Waypoint {
             world: state.world.clone(),
             dimension: target.dimension,
@@ -7526,69 +8254,86 @@ fn cancel_name(state: &mut State) {
     runtime::set_text_input(false);
 }
 
-pub(super) fn drag(game: &Game<'_>, delta: [f32; 2], button: i32, canceled: &mut bool) {
-    if (game.mod_screen() != Some(runtime::MOD_ID)
-        && !(game.title.is_some() && state().caches.title_open))
-        || !game.map_on(runtime::MOD_ID)
-        || button != 0
-    {
-        return;
-    }
+fn drag(
+    controller: &runtime::Controller,
+    screen: &mod_api::ScreenView<'_>,
+    title: bool,
+    button: i32,
+    delta: [f32; 2],
+) -> bool {
     let mut state = state();
+    if (title && !state.caches.title_open) || button != 0 {
+        return false;
+    }
     if state.mode == Mode::Caches {
         if let Some(preview) = &mut state.caches.preview {
             if preview.dragging {
                 preview.camera.pan(delta.map(f64::from));
             }
-            *canceled = true;
-            return;
+            return true;
         }
         if state.caches.scrollbar_grab.is_some() {
-            let snapshot = runtime::initialize(game.native_data_dir(runtime::MOD_ID))
-                .caches
-                .snapshot();
-            let (width, height) = game.gui_size();
+            let snapshot = controller.caches.snapshot();
+            let [_, _, width, height] = screen.rect;
             cache_scroll_to(
                 &mut state,
                 width,
                 height,
-                game.cursor()[1],
+                screen.mouse[1],
                 snapshot.entries.len(),
             );
         }
-        *canceled = true;
-        return;
+        return true;
+    }
+    if state.share.is_some() {
+        return true;
     }
     if state.info.is_some() {
-        *canceled = true;
-        return;
+        return true;
     }
     if state.mode != Mode::Map || !state.dragging {
-        return;
+        return false;
     }
     state.camera.pan([f64::from(delta[0]), f64::from(delta[1])]);
     state.elapsed = 1.0;
-    *canceled = true;
+    true
 }
 
-pub(super) fn scroll(
-    game: &Game<'_>,
+fn scroll(
+    controller: &runtime::Controller,
+    host: &dyn ClientHost,
     screen: &mod_api::ScreenView<'_>,
+    title: bool,
     scroll: [f64; 2],
-    canceled: &mut bool,
-) {
-    if (game.mod_screen() != Some(runtime::MOD_ID)
-        && !(game.title.is_some() && state().caches.title_open))
-        || !game.map_on(runtime::MOD_ID)
-    {
-        return;
-    }
+) -> bool {
     let mut state = state();
+    if title && !state.caches.title_open {
+        return false;
+    }
+    if let Some(dialog) = &mut state.share {
+        let panel = ShareDialog::panel([screen.rect[2], screen.rect[3]]);
+        let max = dialog
+            .players
+            .len()
+            .saturating_sub(ShareDialog::visible_rows(panel));
+        dialog.scroll.scroll(scroll[1], max);
+        return true;
+    }
     if state.mode == Mode::Caches {
         if let Some(preview) = &mut state.caches.preview {
+            if let Some(menu) = preview.info {
+                let probe = preview.probe();
+                let info = preview_information(
+                    host,
+                    preview.layer(),
+                    menu,
+                    probe.as_ref().filter(|p| p.point == menu.block),
+                );
+                scroll_information(host, screen, info, &mut preview.info_scroll, scroll[1]);
+                return true;
+            }
             if preview.form.is_some() || preview.menu.is_some() {
-                *canceled = true;
-                return;
+                return true;
             }
             let rect = rectangle(screen.rect[2], screen.rect[3]);
             if !over_preview_controls(screen.mouse, screen.rect[2], screen.rect[3]) {
@@ -7600,28 +8345,20 @@ pub(super) fn scroll(
                     ],
                 );
             }
-            *canceled = true;
-            return;
+            return true;
         }
-        let snapshot = runtime::initialize(game.native_data_dir(runtime::MOD_ID))
-            .caches
-            .snapshot();
+        let snapshot = controller.caches.snapshot();
         let max = snapshot
             .entries
             .len()
             .saturating_sub(cache_rows(screen.rect[3]));
         state.caches.scroll.scroll(scroll[1], max);
-        *canceled = true;
-        return;
+        return true;
     }
-    if state.info.is_some() {
-        let rect = information_rect(screen.rect[2], screen.rect[3]);
-        let visible = ((rect[3] - 56.0) / 12.0).max(1.0) as usize;
-        let lines = information_lines(game, &state, state.info.unwrap(), rect[2] - 24.0);
-        let max = lines.len().saturating_sub(visible);
-        state.info_scroll.scroll(scroll[1], max);
-        *canceled = true;
-        return;
+    if let Some(menu) = state.info {
+        let info = live_information(host, controller, &state, menu);
+        scroll_information(host, screen, info, &mut state.info_scroll, scroll[1]);
+        return true;
     }
     if state.mode == Mode::Waypoints {
         let rows = state
@@ -7629,19 +8366,17 @@ pub(super) fn scroll(
             .len()
             .saturating_sub(waypoint_visible_rows(screen.rect[3]));
         state.waypoint_scroll.scroll(scroll[1], rows);
-        *canceled = true;
-        return;
+        return true;
     }
     if state.mode != Mode::Map {
-        return;
+        return false;
     }
     if over_map_controls(screen.mouse, screen.rect[2], screen.rect[3]) {
-        *canceled = true;
-        return;
+        return true;
     }
     let rect = rectangle(screen.rect[2], screen.rect[3]);
     if !inside(screen.mouse, rect) {
-        return;
+        return false;
     }
     let offset = [
         f64::from(screen.mouse[0] - rect[0] - rect[2] / 2.0),
@@ -7649,7 +8384,7 @@ pub(super) fn scroll(
     ];
     state.camera.zoom_at(scroll[1], offset);
     state.elapsed = 1.0;
-    *canceled = true;
+    true
 }
 
 fn title_cache_screen(game: &Game<'_>) -> bool {
@@ -7693,22 +8428,30 @@ pub(super) fn cache_pad_event(game: &Game<'_>, event: &winit::event::WindowEvent
                 state.caches.pad_buttons &= !mask;
                 return captured || open;
             }
-            let launch = button == 0 && inside(screen.mouse, title_cache_button(screen.rect[2]));
-            if !open && !launch {
+            if !open {
                 return false;
             }
             state().caches.pad_buttons |= mask;
-            let mut consumed = false;
-            press(game, &screen, button, &mut consumed);
-            true
+            sdk_press(
+                runtime::initialize(game.native_data_dir(runtime::MOD_ID)),
+                game,
+                &screen,
+                true,
+                button,
+            )
         }
         WindowEvent::MouseWheel { delta, .. } if open => {
             let amount = match delta {
                 MouseScrollDelta::LineDelta(x, y) => [f64::from(*x), f64::from(*y)],
                 MouseScrollDelta::PixelDelta(p) => [p.x / 16., p.y / 16.],
             };
-            let mut consumed = false;
-            scroll(game, &screen, amount, &mut consumed);
+            scroll(
+                runtime::initialize(game.native_data_dir(runtime::MOD_ID)),
+                game,
+                &screen,
+                true,
+                amount,
+            );
             true
         }
         _ => false,
@@ -7723,16 +8466,13 @@ pub(super) fn cache_pad_targets(game: &Game<'_>) -> Option<Vec<horizon_client::w
     let state = state();
     let (width, height) = game.gui_size();
     if !state.caches.title_open {
-        let mut targets = super::key_focus::drawn_targets();
-        targets.push(Target {
-            rect: title_cache_button(width),
-            kind: Kind::Button,
-        });
-        return Some(targets);
+        return None;
     }
     let mut rects = Vec::new();
     if let Some(preview) = &state.caches.preview {
-        if let Some(form) = &preview.form {
+        if preview.info.is_some() {
+            rects.push(information_close(information_rect(width, height)));
+        } else if let Some(form) = &preview.form {
             let panel = name_form_rect(width, height);
             let (save, cancel) = match form {
                 PreviewForm::Waypoint(_) => {
@@ -7768,9 +8508,7 @@ pub(super) fn cache_pad_targets(game: &Game<'_>) -> Option<Vec<horizon_client::w
             }
         }
     } else {
-        let catalog = runtime::initialize(game.native_data_dir(runtime::MOD_ID))
-            .caches
-            .snapshot();
+        let catalog = state.caches.displayed.as_ref()?;
         let rows = cache_rows(height);
         let start = state
             .caches
@@ -7826,26 +8564,57 @@ pub(super) fn cache_pad_back(game: &Game<'_>) -> bool {
     if !title_cache_screen(game) || !state().caches.title_open {
         return false;
     }
-    let mut canceled = false;
-    screen_key(game, "key.keyboard.escape", &mut canceled);
-    canceled
+    let Some(screen) = game.screen_view_now() else {
+        return false;
+    };
+    screen_key(
+        runtime::initialize(game.native_data_dir(runtime::MOD_ID)),
+        game,
+        &screen,
+        true,
+        "key.keyboard.escape",
+    )
 }
 
-pub(super) fn screen_key(game: &Game<'_>, key: &str, canceled: &mut bool) {
-    if (game.mod_screen() != Some(runtime::MOD_ID)
-        && !(game.title.is_some() && state().caches.title_open))
-        || !game.map_on(runtime::MOD_ID)
-    {
-        return;
-    }
+fn screen_key(
+    controller: &runtime::Controller,
+    host: &dyn mod_api::ClientHost,
+    screen: &mod_api::ScreenView<'_>,
+    title: bool,
+    key: &str,
+) -> bool {
     let mut state = state();
+    if title && !state.caches.title_open {
+        return false;
+    }
+    if let Some(dialog) = &mut state.share {
+        if key == "key.keyboard.escape" {
+            close_share(&mut state);
+        } else {
+            let panel = ShareDialog::panel([screen.rect[2], screen.rect[3]]);
+            let rows = ShareDialog::visible_rows(panel);
+            let max = dialog.players.len().saturating_sub(rows);
+            match key {
+                "key.keyboard.up" => dialog.scroll.page(false, 1, max),
+                "key.keyboard.down" => dialog.scroll.page(true, 1, max),
+                "key.keyboard.page.up" => dialog.scroll.page(false, rows, max),
+                "key.keyboard.page.down" => dialog.scroll.page(true, rows, max),
+                _ => {}
+            }
+        }
+        return true;
+    }
     if state.mode == Mode::Caches {
         if let Some(preview) = state.caches.preview.as_mut() {
-            if preview.form.is_some() {
+            if preview.info.is_some() {
+                if key == "key.keyboard.escape" {
+                    preview.info = None;
+                }
+            } else if preview.form.is_some() {
                 match key {
-                    "key.keyboard.escape" => finish_preview_form(game, preview, false),
+                    "key.keyboard.escape" => finish_preview_form(controller, preview, false),
                     "key.keyboard.enter" | "key.keyboard.keypad.enter" => {
-                        finish_preview_form(game, preview, true)
+                        finish_preview_form(controller, preview, true)
                     }
                     "key.keyboard.backspace" => match preview.form.as_mut() {
                         Some(PreviewForm::Waypoint(form)) => {
@@ -7862,13 +8631,10 @@ pub(super) fn screen_key(game: &Game<'_>, key: &str, canceled: &mut bool) {
             } else if key == "key.keyboard.escape" && preview.menu.take().is_none() {
                 state.caches.preview = None;
             }
-            *canceled = true;
-            return;
+            return true;
         }
-        let snapshot = runtime::initialize(game.native_data_dir(runtime::MOD_ID))
-            .caches
-            .snapshot();
-        let rows = cache_rows(game.gui_size().1);
+        let snapshot = controller.caches.snapshot();
+        let rows = cache_rows(screen.rect[3]);
         let max = snapshot.entries.len().saturating_sub(rows);
         match key {
             "key.keyboard.up" => state.caches.scroll.page(false, 1, max),
@@ -7886,53 +8652,45 @@ pub(super) fn screen_key(game: &Game<'_>, key: &str, canceled: &mut bool) {
             }
             _ => {}
         }
-        *canceled = true;
-        return;
+        return true;
     }
     if state.info.is_some() {
         if key == "key.keyboard.escape" {
             state.info = None;
         }
-        *canceled = true;
-        return;
+        return true;
     }
     if state.mode == Mode::Name {
         match key {
-            "key.keyboard.escape" => {
-                cancel_name(&mut state);
-                *canceled = true;
-            }
+            "key.keyboard.escape" => cancel_name(&mut state),
             "key.keyboard.backspace" => {
                 if let Some(form) = state.name_form.as_mut() {
                     form.text.pop();
                 }
-                *canceled = true;
             }
             "key.keyboard.enter" | "key.keyboard.keypad.enter" => {
-                save_name(game, &mut state);
-                *canceled = true;
+                save_name(host, controller, &mut state);
             }
-            _ => {
-                *canceled = true;
-            }
+            _ => {}
         }
-        return;
+        return true;
     }
     if key == "key.keyboard.escape" {
         runtime::set_text_input(false);
         state.close = true;
-        *canceled = true;
+        return true;
     }
+    false
 }
 
-pub(super) fn screen_char(game: &Game<'_>, c: char, canceled: &mut bool) {
-    if (game.mod_screen() != Some(runtime::MOD_ID)
-        && !(game.title.is_some() && state().caches.title_open))
-        || !game.map_on(runtime::MOD_ID)
-    {
-        return;
-    }
+fn screen_char(title: bool, c: char) -> bool {
     let mut state = state();
+    if title && !state.caches.title_open {
+        return false;
+    }
+    if state.share.is_some() {
+        return true;
+    }
     if let Some(form) = state.caches.preview.as_mut().and_then(|p| p.form.as_mut()) {
         match form {
             PreviewForm::Waypoint(form) if !c.is_control() && form.text.chars().count() < 32 => {
@@ -7947,21 +8705,20 @@ pub(super) fn screen_char(game: &Game<'_>, c: char, canceled: &mut bool) {
             }
             _ => {}
         }
-        *canceled = true;
-        return;
+        return true;
     }
     if state.mode != Mode::Name {
-        return;
+        return false;
     }
     if c.is_control() {
-        return;
+        return false;
     }
     if let Some(form) = state.name_form.as_mut()
         && form.text.chars().count() < 32
     {
         form.text.push(c);
     }
-    *canceled = true;
+    true
 }
 
 pub(super) fn disconnect(game: &Game<'_>) {
@@ -7973,6 +8730,7 @@ pub(super) fn disconnect(game: &Game<'_>) {
     let next = s.session + 1;
     *s = State {
         session: next,
+        palette: std::mem::take(&mut s.palette),
         ..State::default()
     };
     runtime::set_waypoint_background_transparent(false);

@@ -5,13 +5,26 @@ use horizon_client::{chunk::Chunk, hud::HudBatch};
 use horizon_world::registry::BlockStateId;
 use std::{ops::Range, sync::Arc};
 
-pub enum WorldId {
-    Singleplayer(String),
-    Server(String),
-}
+use ::minimap_worldmap_waypoints_reworked as entry;
+use entry::runtime as rt;
+
 pub struct ClientState {
-    pub world: Option<WorldId>,
+    pub world: Option<String>,
     pub gui_size: [f32; 2],
+}
+
+/// Keep existing cache keys for friend-invite worlds. The SDK intentionally
+/// returns a redacted display label, which must never key persistent terrain.
+pub(super) fn legacy_friend_world(game: &Game<'_>) -> Option<String> {
+    if game.integrated.is_some() {
+        return None;
+    }
+    let remote = game.remote.as_ref().filter(|remote| remote.logged_in)?;
+    let address = &remote.session.address;
+    if !address.starts_with(horizon_client::net::FRIEND) {
+        return None;
+    }
+    rt::waypoint_world(false, address)
 }
 pub struct BiomeId(pub u16);
 pub struct Snapshot {
@@ -22,6 +35,16 @@ pub struct Snapshot {
     air: BlockStateId,
 }
 impl Snapshot {
+    pub(super) fn saved(chunk: Chunk, height: Range<i32>, air: BlockStateId) -> Self {
+        Self {
+            origin: [chunk.x, chunk.z],
+            width: 1,
+            chunks: vec![Some(Arc::new(chunk))],
+            height,
+            air,
+        }
+    }
+
     fn chunk(&self, x: i32, z: i32) -> Option<&Chunk> {
         let dx = i64::from(x >> 4) - i64::from(self.origin[0]);
         let dz = i64::from(z >> 4) - i64::from(self.origin[1]);
@@ -57,8 +80,6 @@ impl Snapshot {
 pub trait MapAccess {
     fn map_client_state(&self) -> Option<ClientState>;
     fn map_chunks(&self, from: [i32; 2], to: [i32; 2]) -> Result<Snapshot, String>;
-    fn map_biome(&self, pos: [i32; 3]) -> Option<String>;
-    fn map_key(&self, mod_id: &str, name: &str, default: &str) -> String;
     fn map_text_width(&self, text: &str) -> f32;
     fn map_text(&self, batch: &mut HudBatch, text: &str, at: [f32; 2], color: u32, shadow: bool);
     fn map_sprite(&self, batch: &mut HudBatch, name: &str, src: [f32; 4], dst: [f32; 4]) -> bool;
@@ -71,15 +92,7 @@ impl MapAccess for Game<'_> {
             return None;
         }
         let (w, h) = self.gui_size();
-        let world = self.remote.as_ref().filter(|r| r.logged_in).and_then(|r| {
-            match self.integrated.as_ref().map(|server| &server.save_folder) {
-                Some(f) => Some(WorldId::Singleplayer(f.clone())),
-                // A memory connection's "local" address does not identify a
-                // world. Keep it transient rather than mixing guests' saves.
-                None if r.session.address == "local" || r.session.address.is_empty() => None,
-                None => Some(WorldId::Server(r.session.address.clone())),
-            }
-        });
+        let world = entry::world_identity(self).or_else(|| legacy_friend_world(self));
         Some(ClientState {
             world,
             gui_size: [w, h],
@@ -106,15 +119,6 @@ impl MapAccess for Game<'_> {
             height: self.world.shape.min_y..self.world.shape.max_y(),
             air: self.world.air,
         })
-    }
-    fn map_biome(&self, pos: [i32; 3]) -> Option<String> {
-        let p = horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
-        let [x, y, z] = self.streaming.biome_zoom.quart_at_block(p);
-        self.biome_name_at_block([x << 2, y << 2, z << 2])
-    }
-    fn map_key(&self, mod_id: &str, name: &str, default: &str) -> String {
-        self.mod_key(mod_id, name)
-            .map_or_else(|| default.to_owned(), |(key, _)| key)
     }
     fn map_text_width(&self, text: &str) -> f32 {
         HudBatch::text_width(&self.gui.atlas, text)
@@ -143,145 +147,29 @@ impl MapAccess for Game<'_> {
         (light & 15, light >> 4)
     }
     fn map_on(&self, id: &str) -> bool {
-        !self.settings.mods.disabled.contains(id)
+        let host: &dyn mod_api::ClientHost = self;
+        host.on(id)
     }
 }
 
-struct Synced {
-    values: [Option<u64>; 21],
-    preferences: ::minimap_worldmap_waypoints_reworked::runtime::minimap::Settings,
-}
-fn row_button(key: &str) -> Option<usize> {
-    use ::minimap_worldmap_waypoints_reworked::runtime as rt;
-    match key {
-        "cache_ram_mib" => Some(18),
-        "cache_manager" => Some(19),
-        "reset" => Some(6),
-        _ => rt::SDK_SETTING_ROWS
-            .iter()
-            .find(|(name, _)| *name == key)
-            .map(|(_, button)| *button),
-    }
-}
-// Only changed preferences reach the SDK's persistence API. Ordinary frames
-// compare fixed-size snapshots without filesystem access or allocations.
-pub fn sync_settings(game: &mut Game<'_>) {
-    use ::minimap_worldmap_waypoints_reworked::{self as entry, runtime as rt};
-    use horizon_client::mod_list::NativeSettingValue as Value;
-    static LAST: std::sync::OnceLock<std::sync::Mutex<Synced>> = std::sync::OnceLock::new();
-    let controller = rt::initialize(game.native_data_dir(rt::MOD_ID));
-    let mut sync = LAST
-        .get_or_init(|| {
-            let initial = entry::initial_settings();
-            let mut values = [None; 21];
-            for (key, button) in rt::SDK_SETTING_ROWS {
-                let _ = key;
-                let index = initial.option_index(button).unwrap_or(0);
-                controller.set_option(button, index);
-                values[button] = Some(index as u64);
-            }
-            controller.set_cache_ram_mib(initial.cache_ram_mib);
-            values[18] = Some(f64::from(initial.cache_ram_mib).to_bits());
-            std::sync::Mutex::new(Synced {
-                values,
-                preferences: initial,
-            })
-        })
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let mut values = sync.values;
-    if let Some(page) = game
-        .settings
-        .mods
-        .installed
-        .iter()
-        .find(|m| m.id == rt::MOD_ID)
-        .and_then(|m| m.native.as_ref())
-    {
-        for row in &page.settings {
-            if let Some(button) = row_button(&row.key) {
-                values[button] = match &row.value {
-                    Value::Choice { index, .. } => Some(*index as u64),
-                    Value::Range { value, .. } => Some(value.to_bits()),
-                    _ => None,
-                };
-            }
-        }
-    }
-    if values == sync.values && controller.settings() == sync.preferences {
+// The public setting hooks cannot refresh an open Options page or show
+// a mod-owned screen from the title menu.
+pub fn apply_options_requests(game: &mut Game<'_>) {
+    if !game.native_window() {
         return;
     }
-    let mut from_sdk = [false; 21];
-    let mut reset = false;
-    let mut caches = false;
-    for (button, value) in values.iter().enumerate() {
-        if *value == sync.values[button] {
-            continue;
-        }
-        let Some(value) = value else {
-            continue;
-        };
-        from_sdk[button] = true;
-        match button {
-            6 => reset = sync.values[6].is_some(),
-            19 => caches = sync.values[19].is_some(),
-            18 => {
-                controller.set_cache_ram_mib(f64::from_bits(*value).round().clamp(16., 512.) as u16)
-            }
-            _ => {
-                controller.set_option(button, *value as usize);
-            }
-        }
-    }
-    if reset {
-        controller.click(6);
-    }
-    let current = controller.settings();
-    let mut writes = Vec::new();
-    if current != sync.preferences {
-        for (key, button) in rt::SDK_SETTING_ROWS {
-            let selected = current.option_index(button).unwrap_or(0);
-            if !from_sdk[button]
-                && (reset || current.option_index(button) != sync.preferences.option_index(button))
-            {
-                writes.push((key, selected.to_string()));
-            }
-            values[button] = Some(selected as u64);
-        }
-        if !from_sdk[18] && (reset || current.cache_ram_mib != sync.preferences.cache_ram_mib) {
-            writes.push(("cache_ram_mib", current.cache_ram_mib.to_string()));
-        }
-        values[18] = Some(f64::from(current.cache_ram_mib).to_bits());
-    }
-    if let Some(page) = game
-        .settings
-        .mods
-        .installed
-        .iter_mut()
-        .find(|m| m.id == rt::MOD_ID)
-        .and_then(|m| m.native.as_mut())
+    if entry::take_refresh_options()
+        && game.screen == super::Screen::Options
+        && let Some(index) = game
+            .settings
+            .mods
+            .installed
+            .iter()
+            .position(|mod_row| mod_row.id == rt::MOD_ID)
     {
-        for row in &mut page.settings {
-            if let Some(button) = row_button(&row.key) {
-                match &mut row.value {
-                    Value::Choice { index, .. } if button != 6 && button != 19 => {
-                        *index = values[button].unwrap_or(0) as usize
-                    }
-                    Value::Range { value, .. } if button == 18 => {
-                        *value = f64::from(current.cache_ram_mib)
-                    }
-                    _ => {}
-                }
-            }
-        }
+        game.native_settings_refresh(index);
     }
-    sync.values = values;
-    sync.preferences = current;
-    drop(sync);
-    for (key, value) in writes {
-        game.store_setting(rt::MOD_ID, key, &value);
-    }
-    if caches {
+    if entry::take_open_caches() {
         super::reworked_maps::open_cache_manager(game);
     }
 }

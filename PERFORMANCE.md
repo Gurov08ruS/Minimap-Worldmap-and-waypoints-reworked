@@ -24,11 +24,16 @@ after their source payloads leave RAM. Atlas assembly uses only immutable loaded
 images; it performs no file reads. Hover height, biome and portal metadata are
 requested separately and loaded asynchronously without changing terrain images.
 
-Visible Horizon LOD acquisition prefers intersecting coarse footprints before
-local detail, with at most eight snapshots per 50 ms. Snapshot deduplication
-tracks live engine identities independently of RAM coverage. Off-screen payload
-eviction therefore cannot repeatedly resubmit the same near sources and starve
-far terrain. Selection partially sorts only the bounded selected prefix.
+Visible Horizon LOD acquisition prefers intersecting coarse footprints. The
+client submits ordinary snapshots first and permits four LOD jobs in flight
+across sampling and storage, checking for free slots every 50 ms. Snapshot
+deduplication checks live engine identities directly, independently of RAM
+coverage. Selection partially sorts only the bounded selected prefix.
+
+Saved visible overviews load ahead of raw visible LOD. The last published
+composition at a footprint remains usable when its image was evicted and raw
+LOD becomes resident there. A dirty overview remains visible during its rebuild.
+Identical detailed snapshots reuse their canonical record and derived images.
 
 ## Budgets and GPU pages
 
@@ -77,6 +82,13 @@ bounded nearby/recent candidates. At most four ordinary chunk snapshots are
 submitted per pass, yielding after approximately 800 microseconds once an attempt
 has been made. An individual engine snapshot cannot be preempted.
 
+Visible surface tint reads use batches of 16 column heights and an approximately
+800 microsecond cooperative budget per frame. When its live chunk unloads, the
+queued snapshot is sampled with the tints collected so far. Saturated tint
+processing falls back to the snapshot's biome colours. Palette warming starts
+once a player is available. The pack API supplies texture bytes on the client
+thread and `map-texture-decode` averages the PNG on its worker.
+
 ## Profiling and reproducible checks
 
 Set `MWWR_PROFILE=1` in the client process environment. The ordinary client log
@@ -84,6 +96,8 @@ receives summaries around the five-second commit interval; the mod creates no
 profiling files or network requests. Stages include `client-frame`, `hud-map`,
 `lod-snapshot-pick`, `snapshot-collection`, `sampling`, `disk-read`, `commit`,
 `visual-stream`, `visual-atlas`, `shade-worker`, `page-upload` and `texture-transfer`.
+For world entry track `cache-open`, `surface-palette`, `surface-texture-decode`
+and `surface-tints` alongside the time to first visible terrain.
 Each stage retains its latest 128 timing samples per window. Counts and bytes
 cover the window; percentiles describe retained samples. Disk counters include
 pending hits and absent-key attempts, not just physical reads; upload counters

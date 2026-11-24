@@ -1,7 +1,7 @@
 # Minimap, Worldmap and waypoints reworked
 
 A native Horizon mod by daniliammo, continued as [Gurov08ruS](https://github.com/Gurov08ruS).
-Version **0.7.9** uses Horizon's signed native SDK and the modern
+Version **0.7.18** uses Horizon's signed native SDK and the modern
 flat **`.hmod`** format. It includes the cache manager, LOD colour fixes and
 configurable two-letter waypoint markers. Earlier **0.6.1** packages use the legacy `.hnmod` format for the older game.
 Use the current `.hmod` source package with the current launcher. See [CHANGELOG.md](CHANGELOG.md).
@@ -9,6 +9,89 @@ Use the current `.hmod` source package with the current launcher. See [CHANGELOG
 <p align="center">
   <img src="assets/icon.png" width="128" alt="Minimap, Worldmap and waypoints reworked mod icon">
 </p>
+
+## New in 0.7.18
+
+Targets Nightly **2026-11-22 · `f1bb66f`** (21:01 UTC).
+
+For a local world, the mod checks previously mapped chunks against the
+region files while the world is open. If the saved chunk reproduces the
+map sample, the cache keeps a chunk reference and can release the duplicate
+payload. The live map and offline preview read referenced chunks on a worker.
+Unique map samples and LOD coverage stay in the mod cache.
+
+## New in 0.7.17
+
+Right-click a point on the world map to send its coordinates to chat.
+Right-click a saved waypoint or select **Share…** in the waypoint list to
+send its name, dimension, coordinates and colour. Choose **All players** or
+a player shown in the server's Tab list. Personal messages use the server's
+`/msg` command.
+
+A recipient using this version can open chat and click **Add to map** next
+to the waypoint message. The point is saved in the recipient's current world.
+
+## New in 0.7.16
+
+Open **Map caches → Manage…** from the mod's Options page on the title screen
+or in a world. The world map keeps its **Map caches…** shortcut.
+
+The cache catalog, offline preview controls and waypoint forms use public SDK
+drawing and mouse hooks. The preview still uses the shared terrain renderer.
+See the [Horizon SDK gap report](HORIZON-SDK-REPORT.md).
+
+## New in 0.7.15
+
+World waypoint overlays and map keyboard, text, drag and scroll events use
+public SDK hooks. The waypoint list, waypoint and coordinate editors, and
+title cache button use the public drawing context. The chunk inspection panel
+uses SDK font measurements and biome translations. The package still targets
+Nightly `2b77287`.
+See the [Horizon SDK gap report](HORIZON-SDK-REPORT.md).
+
+## New in 0.7.14
+
+Targets Nightly **2026-11-22 · `2b77287`**. Choosing an arrow variant or spear
+material also activates that marker on the maps.
+
+## New in 0.7.13
+
+Visible, loaded surface tiles use Horizon's positional block tint through
+the public SDK. Relief can darken the map and keeps flat terrain at its
+material colour. Cached images are rebuilt from retained terrain samples.
+Visits refresh the saved material colours for loaded areas.
+
+Map, waypoint and cache controls use Horizon's vanilla button sprites and
+resource-pack scaling. The buttons retain their colour icons.
+
+Dimension and portal icons follow the active resource packs. The minimap
+frame uses the normal button theme. In the mod settings, **Player marker**
+selects the classic pointer, an arrow or a spear. **Marker arrow** selects
+ordinary, spectral or tipped arrows. **Spear material** selects wood, stone,
+copper, iron, gold, diamond or netherite. Both maps use the same marker.
+
+## New in 0.7.12
+
+Detailed terrain and distant LOD use the top-face texture selected by Horizon
+and read its PNG through the active resource stack. Grass combines the texture
+and biome tint. Dirt takes its colour from the texture, including resource-pack
+overrides. Returning to an area refreshes its saved map colours as terrain
+arrives. See the [SDK migration notes](SDK-MIGRATION.md) for atlas limits.
+
+## New in 0.7.11
+
+Map settings, coordinate copying, saved-world and server identification,
+client biome reads, remote chunk arrivals and ordinary death waypoints now
+use public Horizon SDK services. Existing caches keep their world keys.
+The terrain renderer and main-menu cache browser still require native
+adapters. The package remains pinned to Nightly `0a875da`.
+
+## New in 0.7.10
+
+The offline map shows cursor coordinates and the biome in one row. It marks
+LOD samples and approximate heights. Right-click outlines the selected chunk
+and region. The **Chunk and region information** action shows their coordinates
+and bounds, the saved terrain source, active layer and available biome.
 
 ## New in 0.7.9
 
@@ -54,7 +137,7 @@ and uses the saved heading when available.
 
 ## New in 0.7.5
 
-Open **Map caches** from Horizon's main menu. Select a cache and choose **View**
+Open the **Map caches** manager. Select a cache and choose **View**
 to pan and zoom its saved surface and distant terrain, with tabs for saved
 dimensions. A grey marker shows the player's last recorded position, including
 the coordinates and dimension. Older caches get a marker after playing that
@@ -177,8 +260,8 @@ The full changes since 0.6.0 are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## Install
 
-Requires Horizon Nightly **2026-11-20 · `0a875da`**, Minecraft **26.3** and a
-launcher with the signed-SDK native route (**0.2.88** recommended).
+Requires Horizon Nightly **2026-11-22 · `f1bb66f`**, Minecraft **26.3** and a
+launcher with the signed-SDK native route (**0.2.103** recommended).
 
 Build the current `.hmod` source package:
 
@@ -186,7 +269,7 @@ Build the current `.hmod` source package:
 python3 tools/package.py
 ```
 
-Import `target/minimap_worldmap_waypoints_reworked-0.7.9.hmod` in the launcher,
+Import `target/minimap_worldmap_waypoints_reworked-0.7.18.hmod` in the launcher,
 enable it for the chosen instance and build that instance's native mods. The
 launcher obtains the matching signed SDK and compiles the mod and its function
 copies; it does not rebuild Horizon. A `.hnmod` cannot be converted by renaming
@@ -231,8 +314,9 @@ language in its language settings. Saved waypoint names are preserved as entered
   data source and LOD quality level. LOD data is flagged in yellow, including
   mixed detailed/LOD region coverage. A LOD footprint is counted as a footprint,
   rather than invented detailed chunks. Visit dates are not recorded yet.
-- Dimension tabs use original 16×16 pictograms for the player, Overworld, Nether
-  and End. Each of the 67 vanilla
+- Dimension tabs use 16×16 icons. The Overworld uses the grass block item model,
+  the Nether uses the portal texture, and the End uses the portal frame texture.
+  Each of the 67 vanilla
   biomes has its own original 16×16 pixel icon, including sulfur caves and the void;
   hover over a waypoint's biome icon for its localized name.
   Each waypoint's biome sample is saved with it in `settings.ini`, so it
@@ -270,7 +354,8 @@ language in its language settings. Saved waypoint names are preserved as entered
   Panning, zooming, the minimap's follow and the player marker ease between
   frames instead of snapping to mouse steps or server ticks.
 - The world map outlines the block under the pointer with a thin black border
-  and a translucent white fill. The footer puts the pointed-at coordinates and
+  and a translucent white fill. Both maps also show a faint outline and tint
+  over the chunk under the cursor. The footer puts the pointed-at coordinates and
   the converted Nether coordinates on one line, with the localised biome on the
   line below. Over water or lava, Y is the liquid surface and the bottom Y of
   the column is shown in parentheses, both there and in the point menu.
@@ -318,8 +403,8 @@ language in its language settings. Saved waypoint names are preserved as entered
 - The world map's **Player / Overworld / Nether / End** tabs select its dimension.
 - **Minimap dimension** in the mod's settings selects the minimap's dimension
   independently. **Player** follows the player's current dimension on either map.
-- The player marker is an arrow pointing in the player’s viewing direction on
-  both maps. It stays pointed upward when the minimap rotates with the player.
+- The player marker follows the player's viewing direction on both maps. It
+  points upward when the minimap rotates with the player.
   The player marker is drawn in every selected dimension. Nether and Overworld
   positions convert by ×8/÷8, the End and Overworld share one scale, and the
   marker is dimmed while the player stands in another dimension.
@@ -364,25 +449,24 @@ It neither requests extra terrain nor drives LOD generation. LOD is stored as
 16×16-sample footprints with their original extent and stride, only for the surface
 layer. It does not substitute surface terrain for caves or Nether underground
 layers. Detailed cached chunks always win, including known void; newer LOD never
-overwrites them. Unchanged CPU snapshots are ignored; a changed snapshot can fill unknown LOD
-cells, while existing samples and all detailed data keep priority. Up to eight
-LOD snapshots are queued every 50 ms, prioritizing visible coarse coverage before
-local detail. Snapshot identity is tracked independently of RAM coverage so
+overwrites them. Unchanged CPU snapshots are ignored. A changed snapshot can
+fill gaps or update observed colours, and absent cells retain their coverage. Up to four
+LOD jobs can be in flight at once. Ordinary chunk snapshots are submitted before
+LOD. Available LOD slots are filled every 50 ms, prioritizing visible coarse
+coverage. Snapshot identity is tracked independently of RAM coverage so
 evicted tiles cannot repeatedly starve distant LOD. The disk repository retains off-screen terrain; RAM retention is budgeted by the Map RAM slider.
 Work queues and snapshot submission rates remain bounded. Approximate surface
 Y and biome names are retained with LOD samples, independently of Horizon’s
 current camera/frustum; approximate heights are marked with `≈`.
 
-The sampler uses ordinary client-loaded chunks and map colours; underground/Nether
-views sample below the player's head. Leaf blocks use the mean colour of their
-actual game texture multiplied by the same tint source the world applies: oak,
-jungle, acacia, dark oak and mangrove follow the biome foliage colour, birch and
-spruce keep their fixed shades, and cherry, pale oak and azalea keep their
-untinted texture colours. Water uses the biome water colour, lily pads use the
-biome grass colour, and vines use the biome foliage colour. Grass, foliage and
-water tints are averaged over a small radius, so biome boundaries fade instead
-of forming hard bands; LOD tiles blend neighbouring samples in the same way.
-The leaf palette follows resource-pack reloads. Translucent columns are composited instead
+The sampler uses ordinary client-loaded chunks. Underground and Nether views
+sample below the player's head. The palette averages the resolved surface
+texture with alpha weighting and applies the model's tint. The visible,
+loaded surface uses SDK tint reads at the sampled block positions. Caves and
+LOD continue to use the available biome samples with the configured blend
+radius. Missing texture resources use the
+fallback map palette. The surface palette follows resource-pack reloads.
+Translucent columns are composited instead
 of stopping at their top block: water (including bubble columns) and the
 glass-family blocks (glass, stained glass and panes, ice, copper grates,
 honey/slime blocks, tinted glass) keep their map tint as a semi-transparent
@@ -390,13 +474,14 @@ overlay over the first opaque block. Water thickens with depth, so shallow water
 keeps most of the seabed colour while deep water darkens it in steps; the relief
 shading also follows the seabed under the water. Clear glass and panes use a
 neutral tint, while stained panes use their dye colour. Scaffolding and cobwebs
-are translucent too.
+are translucent too. Kelp and seagrass tint the water in detailed terrain,
+with a weaker tint farther below the surface.
 
 Grass-like ground cover is left out so it does not carpet every pixel: short and
-tall grass, ferns, bushes, dead bushes and dry grass are skipped and the terrain
-below them is shown. Flowers, crops, saplings, mushrooms, vines and the other
-plants use curated colours close to their petals, fruit and stems instead of the
-single generic plant green. Render-invisible blocks such as barriers, light
+tall grass, ferns, bushes, dead bushes, dry grass and fallen leaf litter are
+skipped and the terrain below them is shown. Flowers, crops, saplings,
+mushrooms, vines and other plants use colours close to their petals, fruit and
+stems. Render-invisible blocks such as barriers, light
 blocks and moving pistons leave no map pixel. Nether portals, End portals and End
 gateways are recorded as map features and get their own markers.
 
@@ -485,8 +570,8 @@ renderer. The legacy small-image path still uses the shared native RGBA slot.
 ## Compatibility
 
 - Minecraft Java Edition **26.3**.
-- Signed Horizon SDK / Nightly **2026-11-20**, commit
-  `0a875da91dbb0fdcb7ba8c42c11341aa229af51a`.
+- Signed Horizon SDK / Nightly **2026-11-22**, commit
+  `f1bb66f353cf67f2aa4665293fc75c8d91186fc7`.
 - SDK Rust **1.99.1**, package format **6**; Horizon Mixins
   `e59da9094f0c2fdda6c627fe9eff22dec6a906f0`, plan schema **6**.
 
@@ -498,7 +583,7 @@ snapshots and the full-screen map render path. Horizon therefore requires an
 exact game commit; API surface compatibility (`uses.json` / `fits`) cannot make
 these internal adapters portable across builds. Other game revisions require a
 validated port, even when the public API changes only additively. See Horizon's
-[SDK compatibility rules](https://github.com/horizon-rust/horizon/blob/0a875da91dbb0fdcb7ba8c42c11341aa229af51a/docs/modding/src/how-to/native-mods/14-checking-a-mod-against-a-build.md).
+[SDK compatibility rules](https://github.com/horizon-rust/horizon/blob/f1bb66f353cf67f2aa4665293fc75c8d91186fc7/docs/modding/src/how-to/native-mods/14-checking-a-mod-against-a-build.md).
 
 The shared runtime and game adapters use portable APIs; the registration path decoder is gated for Unix and
 Windows, preserving non-Unicode paths. Linux was exercised with the installed
@@ -540,6 +625,10 @@ crate tests run against the fetched API source without rebuilding the game.
 Archived private-renderer fixtures are documented in `tests/legacy_adapter/` and
 are not counted as modern SDK passes. Live GUI checks use the disposable instance
 and `examples/sdk_fixture.rs`, not a player's worlds.
+
+After a successful SDK build in `target/modern-launcher-data`, the validation
+tool asks Horizon Launcher to remove unused native game builds. The launcher
+applies its instance and runtime protections.
 
 To regenerate the SDK label catalog, run `cargo run --example export_settings`
 and export its language/key/value rows to `native/assets/<id>/lang/`. The

@@ -10,20 +10,43 @@ fn main() {
         rt::set_language(language);
         let base = rt::minimap::Settings::default();
         for (key, button) in rt::SDK_SETTING_ROWS {
-            let label = if button == 20 {
-                rt::tr(
+            let label = match button {
+                20 => rt::tr(
                     "Waypoint initials",
                     "Буквы вейпоинтов",
                     "Initiales des repères",
                     "Iniciales de marcadores",
                     "Wegpunktinitialen",
                 )
-                .to_owned()
-            } else {
-                base.labels()[button].split_once(':').map_or_else(
+                .to_owned(),
+                21 => rt::tr(
+                    "Player marker",
+                    "Маркер игрока",
+                    "Marqueur du joueur",
+                    "Marcador del jugador",
+                    "Spielermarkierung",
+                )
+                .to_owned(),
+                22 => rt::tr(
+                    "Marker arrow",
+                    "Стрела маркера",
+                    "Flèche du marqueur",
+                    "Flecha del marcador",
+                    "Markierungspfeil",
+                )
+                .to_owned(),
+                23 => rt::tr(
+                    "Spear material",
+                    "Материал копья",
+                    "Matériau de la lance",
+                    "Material de la lanza",
+                    "Speermaterial",
+                )
+                .to_owned(),
+                _ => base.labels()[button].split_once(':').map_or_else(
                     || base.labels()[button].clone(),
                     |(name, _)| name.to_owned(),
-                )
+                ),
             };
             line(language, &format!("mwwr.setting.{key}"), &label);
             for (index, option) in rt::minimap::Settings::options(button).iter().enumerate() {
@@ -48,18 +71,18 @@ fn main() {
             (
                 "mwwr.setting.cache_manager",
                 rt::tr(
-                    "Cache (in world)",
-                    "Кеш (в мире)",
-                    "Cache (en jeu)",
-                    "Caché (en el mundo)",
-                    "Cache (im Spiel)",
+                    "Map caches",
+                    "Кеши карт",
+                    "Caches des cartes",
+                    "Cachés de mapas",
+                    "Karten-Caches",
                 ),
             ),
             (
                 "mwwr.action.cache_manager",
                 rt::tr(
                     "Manage…",
-                    "Менеджер…",
+                    "Управление…",
                     "Gérer…",
                     "Administrar…",
                     "Verwalten…",
