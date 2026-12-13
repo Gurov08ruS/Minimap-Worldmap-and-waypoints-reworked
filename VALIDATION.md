@@ -1,5 +1,11 @@
 # Validation
 
+## 0.7.20 — Horizon Nightly 2026-12-06
+
+Windows package 	arget/minimap_worldmap_waypoints_reworked-0.7.20.hmod was produced with py -3 tools/package.py; 436,528 bytes, SHA-256 d5fe47e823c186cf62e0eb35ae8c606b59670588fc29fe5671a79ca1ef05a9bf. The manifest pins Horizon 11cd4438f756aa5ed1fb90802dfde0cf7a9e38be and Mixins e59da9094f0c2fdda6c627fe9eff22dec6a906f0.
+
+The supplied pre-fix launcher log reached compilation of horizon_patched and failed because the renderer called Game::hud, which is unavailable in this Nightly. The render hook now uses Game::prepare_frame_hud. Native compilation after this fix and a combined build with Freecam 2.0.4 have not yet been verified.
+
 ## 0.7.18 — local save terrain and Nightly f1bb66f
 
 Linux, signed Horizon Nightly `f1bb66f353cf67f2aa4665293fc75c8d91186fc7`

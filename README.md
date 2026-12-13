@@ -1,7 +1,7 @@
 # Minimap, Worldmap and waypoints reworked
 
 A native Horizon mod by daniliammo, continued as [Gurov08ruS](https://github.com/Gurov08ruS).
-Version **0.7.18** uses Horizon's signed native SDK and the modern
+Version **0.7.20** uses Horizon's signed native SDK and the modern
 flat **`.hmod`** format. It includes the cache manager, LOD colour fixes and
 configurable two-letter waypoint markers. Earlier **0.6.1** packages use the legacy `.hnmod` format for the older game.
 Use the current `.hmod` source package with the current launcher. See [CHANGELOG.md](CHANGELOG.md).
@@ -9,6 +9,16 @@ Use the current `.hmod` source package with the current launcher. See [CHANGELOG
 <p align="center">
   <img src="assets/icon.png" width="128" alt="Minimap, Worldmap and waypoints reworked mod icon">
 </p>
+
+## New in 0.7.20
+
+Updates the full-map render hook for Nightly `11cd443` and aligns its Mixins
+pin with the signed SDK so it can build alongside mods using that SDK pin.
+
+## New in 0.7.19
+
+Targets Horizon Nightly **2026-12-06 · `11cd443`**. The native hooks and
+modules are rebuilt against the latest Nightly installed in the launcher.
 
 ## New in 0.7.18
 
@@ -260,7 +270,7 @@ The full changes since 0.6.0 are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## Install
 
-Requires Horizon Nightly **2026-11-22 · `f1bb66f`**, Minecraft **26.3** and a
+Requires Horizon Nightly **2026-12-06 · `11cd443`**, Minecraft **26.3** and a
 launcher with the signed-SDK native route (**0.2.103** recommended).
 
 Build the current `.hmod` source package:
@@ -269,7 +279,7 @@ Build the current `.hmod` source package:
 python3 tools/package.py
 ```
 
-Import `target/minimap_worldmap_waypoints_reworked-0.7.18.hmod` in the launcher,
+Import `target/minimap_worldmap_waypoints_reworked-0.7.20.hmod` in the launcher,
 enable it for the chosen instance and build that instance's native mods. The
 launcher obtains the matching signed SDK and compiles the mod and its function
 copies; it does not rebuild Horizon. A `.hnmod` cannot be converted by renaming
@@ -570,8 +580,8 @@ renderer. The legacy small-image path still uses the shared native RGBA slot.
 ## Compatibility
 
 - Minecraft Java Edition **26.3**.
-- Signed Horizon SDK / Nightly **2026-11-22**, commit
-  `f1bb66f353cf67f2aa4665293fc75c8d91186fc7`.
+- Signed Horizon SDK / Nightly **2026-12-06**, commit
+  `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be`.
 - SDK Rust **1.99.1**, package format **6**; Horizon Mixins
   `e59da9094f0c2fdda6c627fe9eff22dec6a906f0`, plan schema **6**.
 
@@ -583,7 +593,7 @@ snapshots and the full-screen map render path. Horizon therefore requires an
 exact game commit; API surface compatibility (`uses.json` / `fits`) cannot make
 these internal adapters portable across builds. Other game revisions require a
 validated port, even when the public API changes only additively. See Horizon's
-[SDK compatibility rules](https://github.com/horizon-rust/horizon/blob/f1bb66f353cf67f2aa4665293fc75c8d91186fc7/docs/modding/src/how-to/native-mods/14-checking-a-mod-against-a-build.md).
+[SDK compatibility rules](https://github.com/horizon-rust/horizon/blob/11cd4438f756aa5ed1fb90802dfde0cf7a9e38be/docs/modding/src/how-to/native-mods/14-checking-a-mod-against-a-build.md).
 
 The shared runtime and game adapters use portable APIs; the registration path decoder is gated for Unix and
 Windows, preserving non-Unicode paths. Linux was exercised with the installed
