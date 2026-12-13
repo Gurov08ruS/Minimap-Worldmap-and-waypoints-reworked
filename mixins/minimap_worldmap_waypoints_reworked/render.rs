@@ -40,10 +40,7 @@ fn render_map_only(game: &mut crate::game::Game<'_>) -> core::ops::ControlFlow<R
     game.locator_camera = None;
     game.posed_rotation = None;
     game.screen_blur_requested.set(false);
-    let mut hud = game.hud(size);
-    game.flush_ime(&mut hud);
-    game.native_gui_render_post(&mut hud, game.ui.hide_gui, game.focused);
-    game.resolve_inline_profiles(&hud.inline_profiles);
+    let mut hud = game.prepare_frame_hud(size);
     // Map tiles and glyphs produced this frame must reach the GPU this frame.
     hud.patches.append(&mut game.map_patches);
     let mut frame = crate::game::loading_frame(&hud);

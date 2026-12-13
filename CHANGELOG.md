@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.20 — Horizon Nightly 2026-12-06
+
+- Use the Nightly HUD preparation method in the full-map render hook.
+- Align the Mixins pin with the signed Horizon SDK for builds alongside matching mods.
+
+## 0.7.19 — Horizon Nightly 2026-12-06
+
+- Update the signed Horizon SDK and native compatibility pin to Nightly `11cd443`.
+- Refresh the pinned Horizon source hashes and horizon-mixins revision.
+- Use the Nightly HUD preparation method in the full-map render hook.
+
 ## 0.7.18 — reuse local save terrain
 
 - Target the signed SDK for Horizon Nightly `2026-11-22 · f1bb66f` (21:01 UTC).
