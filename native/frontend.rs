@@ -381,6 +381,10 @@ struct State {
     settings_return_to_map: bool,
     friend_input: String,
     friend_input_focused: bool,
+    iso_base_y: f64,
+    iso_base_y_init: bool,
+    iso_cam_active: bool,
+    iso_cam_pose: ([f64; 3], f32, f32),
 }
 
 impl Default for State {
@@ -436,6 +440,10 @@ impl Default for State {
             settings_return_to_map: false,
             friend_input: String::new(),
             friend_input_focused: false,
+            iso_base_y: 64.0,
+            iso_base_y_init: false,
+            iso_cam_active: false,
+            iso_cam_pose: ([0.0; 3], ISO_YAW_DEG, ISO_PITCH_DEG),
         }
     }
 }
@@ -467,6 +475,9 @@ pub fn on_disconnect() {
     st.players.clear();
     st.minimap_enlarge.reset();
     st.minimap_tex_span = 0.0;
+    st.iso_base_y = 64.0;
+    st.iso_base_y_init = false;
+    st.iso_cam_active = false;
     st.friend_input_focused = false;
     st.caches.preview = None;
     st.caches.title_open = false;
@@ -487,6 +498,15 @@ pub fn on_resources_reloaded() {
 
 pub fn title_overlay_active() -> bool {
     state().caches.title_open
+}
+
+pub fn iso_camera_active() -> bool {
+    state().iso_cam_active
+}
+
+pub fn iso_camera_pose() -> Option<([f64; 3], f32, f32)> {
+    let st = state();
+    st.iso_cam_active.then_some(st.iso_cam_pose)
 }
 
 pub fn open_settings_from_options(host: &mut dyn ClientHost, controller: &runtime::Controller) {
@@ -600,6 +620,9 @@ pub fn update(host: &mut dyn ClientHost, controller: &'static runtime::Controlle
             st.last_minimap_key = (0, 0, 0, 0, 0, false, false, 0);
             st.minimap_tex_span = 0.0;
             st.minimap_enlarge.reset();
+            st.iso_base_y = 64.0;
+            st.iso_base_y_init = false;
+            st.iso_cam_active = false;
             st.sampler.reset();
             st.entities.clear();
             st.players.clear();
@@ -716,6 +739,34 @@ pub fn update(host: &mut dyn ClientHost, controller: &'static runtime::Controlle
 
         let view_dim = effective_dimension(settings.world_dimension, st.actual_dimension);
         let layer = active_layer(view_dim, st.player_pos[1]);
+        let iso_active = st.world_map_open
+            && st.mode == Mode::Map
+            && iso_zoom_active(&settings, st.camera.zoom)
+            && view_dim == st.actual_dimension;
+        st.iso_cam_active = iso_active;
+        if iso_active {
+            let cov = controller.maps.coverage();
+            let center_block = [
+                st.camera.center[0].floor() as i32,
+                st.camera.center[1].floor() as i32,
+            ];
+            let target_y = cov
+                .detailed_height(view_dim, layer, center_block)
+                .map(f64::from)
+                .or_else(|| {
+                    cov.lod_sample(view_dim, layer, center_block)
+                        .map(|s| f64::from(s.height))
+                })
+                .unwrap_or(st.player_pos[1]);
+            if !st.iso_base_y_init {
+                st.iso_base_y = target_y;
+                st.iso_base_y_init = true;
+            } else {
+                let blend = 1.0 - (-6.0 * dt).exp();
+                st.iso_base_y += (target_y - st.iso_base_y) * blend;
+            }
+            st.iso_cam_pose = iso_camera_pose_for(st.camera.center, st.iso_base_y, st.camera.zoom);
+        }
         let (current_view, target_view) = if st.world_map_open && st.mode == Mode::Map {
             let rect = map_rect(st.last_gui_size[0], st.last_gui_size[1]);
             (
@@ -1609,17 +1660,38 @@ pub fn press(
                 let rect = map_rect(width, height);
                 let layer = active_layer(dim, st.player_pos[1]);
                 let view = large_view(st.session, dim, layer, &st.camera, rect);
-                let block = view.block_at(f64::from(screen.mouse[0]), f64::from(screen.mouse[1]));
+                let cov = controller.maps.coverage();
+                let cam3d = (st.iso_cam_active && dim == st.actual_dimension)
+                    .then(|| host.camera())
+                    .flatten()
+                    .map(|camera| CameraProjector {
+                        camera,
+                        size: [width, height],
+                    });
+                let proj = match &cam3d {
+                    Some(c) => MapProjector::Camera3D(c),
+                    None => MapProjector::Flat(&view),
+                };
+                let block = match &cam3d {
+                    Some(c) => c.pick_block(
+                        f64::from(screen.mouse[0]),
+                        f64::from(screen.mouse[1]),
+                        st.iso_base_y,
+                        &cov,
+                        dim,
+                        layer,
+                    ),
+                    None => view.block_at(f64::from(screen.mouse[0]), f64::from(screen.mouse[1])),
+                };
                 let wp = waypoint_at_screen(
                     &st.waypoints,
                     &st.waypoint_labels,
                     dim,
-                    &view,
+                    &proj,
                     rect,
                     screen.mouse,
                     |s| host.text_width(&mod_api::Text::literal(s)).unwrap_or(0) as f32,
                 );
-                let cov = controller.maps.coverage();
                 let (height, height_approximate) = if let Some(w) = wp {
                     (Some(w.y), false)
                 } else if let Some(h) = cov.detailed_height(dim, layer, block) {
@@ -1702,7 +1774,17 @@ pub fn drag(
     }
     match st.mode {
         Mode::Map if st.menu.is_none() && st.info.is_none() && st.share.is_none() => {
-            st.camera.pan([f64::from(delta[0]), f64::from(delta[1])]);
+            if st.iso_cam_active {
+                let world_delta =
+                    iso_pan_world_delta(st.camera.zoom, [f64::from(delta[0]), f64::from(delta[1])]);
+                let next = [
+                    st.camera.center[0] - world_delta[0],
+                    st.camera.center[1] - world_delta[1],
+                ];
+                st.camera.snap(next);
+            } else {
+                st.camera.pan([f64::from(delta[0]), f64::from(delta[1])]);
+            }
             true
         }
         Mode::Caches => {
@@ -1743,7 +1825,7 @@ pub fn drag(
 }
 
 pub fn scroll(
-    _controller: &runtime::Controller,
+    controller: &runtime::Controller,
     _host: &dyn ClientHost,
     screen: &ScreenView<'_>,
     title: bool,
@@ -1763,11 +1845,15 @@ pub fn scroll(
                 st.info_scroll.scroll(delta, 1000);
             } else if st.menu.is_none() && st.share.is_none() {
                 let [w, h] = [screen.rect[2], screen.rect[3]];
-                let offset = [
-                    f64::from(screen.mouse[0] - w * 0.5),
-                    f64::from(screen.mouse[1] - h * 0.5),
-                ];
-                st.camera.zoom_at(delta, offset);
+                if st.iso_cam_active {
+                    st.camera.zoom_target = maps::zoom_step(st.camera.zoom_target, delta);
+                } else {
+                    let offset = [
+                        f64::from(screen.mouse[0] - w * 0.5),
+                        f64::from(screen.mouse[1] - h * 0.5),
+                    ];
+                    st.camera.zoom_at(delta, offset);
+                }
             }
             true
         }
@@ -2476,6 +2562,252 @@ fn draw_map_scene(
 // World map screen
 // ---------------------------------------------------------------------------
 
+const ISO_ZOOM_THRESHOLD: f64 = 0.35;
+const ISO_YAW_DEG: f32 = 135.0;
+const ISO_PITCH_DEG: f32 = 45.0;
+
+fn iso_zoom_active(settings: &Settings, zoom: f64) -> bool {
+    settings.isometric_view && zoom <= ISO_ZOOM_THRESHOLD
+}
+
+/// Compute the real 3D game camera pose for the aerial isometric World Map view.
+/// Looking toward `yaw = 135°` (NW) and `pitch = 45°` places North up-right,
+/// West up-left, East down-right, and South down-left.
+fn iso_camera_pose_for(center: [f64; 2], base_y: f64, zoom: f64) -> ([f64; 3], f32, f32) {
+    let dist = (zoom * 360.0).clamp(32.0, 150.0);
+    let yaw_rad = f64::from(ISO_YAW_DEG).to_radians();
+    let pitch_rad = f64::from(ISO_PITCH_DEG).to_radians();
+    let fx = -yaw_rad.sin() * pitch_rad.cos();
+    let fy = -pitch_rad.sin();
+    let fz = yaw_rad.cos() * pitch_rad.cos();
+    (
+        [
+            center[0] - fx * dist,
+            base_y - fy * dist,
+            center[1] - fz * dist,
+        ],
+        ISO_YAW_DEG,
+        ISO_PITCH_DEG,
+    )
+}
+
+fn iso_pan_world_delta(zoom: f64, screen_delta: [f64; 2]) -> [f64; 2] {
+    let yaw_rad = f64::from(ISO_YAW_DEG).to_radians();
+    let right = [-yaw_rad.cos(), -yaw_rad.sin()];
+    let down = [yaw_rad.sin(), -yaw_rad.cos()];
+    let scale = zoom.max(0.05) * 1.35;
+    [
+        (right[0] * screen_delta[0] + down[0] * screen_delta[1]) * scale,
+        (right[1] * screen_delta[0] + down[1] * screen_delta[1]) * scale,
+    ]
+}
+
+fn iso_heading_dir(yaw_degrees: f32) -> [f32; 2] {
+    let p_rad = f64::from(yaw_degrees).to_radians();
+    let p_fx = -p_rad.sin();
+    let p_fz = p_rad.cos();
+    let cam_rad = f64::from(ISO_YAW_DEG).to_radians();
+    let sx = p_fx * -cam_rad.cos() + p_fz * -cam_rad.sin();
+    let sy = p_fx * cam_rad.sin() + p_fz * -cam_rad.cos();
+    let len = sx.hypot(sy);
+    if len <= 1e-6 {
+        [0.0, -1.0]
+    } else {
+        [(sx / len) as f32, (sy / len) as f32]
+    }
+}
+
+fn mat4_mul_f64(a: [f64; 16], b: [f64; 16]) -> [f64; 16] {
+    let mut out = [0.0; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            let mut sum = 0.0;
+            for k in 0..4 {
+                sum += a[k * 4 + row] * b[col * 4 + k];
+            }
+            out[col * 4 + row] = sum;
+        }
+    }
+    out
+}
+
+fn mat4_mul_vec_f64(m: [f64; 16], v: [f64; 4]) -> [f64; 4] {
+    [
+        m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12] * v[3],
+        m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13] * v[3],
+        m[2] * v[0] + m[6] * v[1] + m[10] * v[2] + m[14] * v[3],
+        m[3] * v[0] + m[7] * v[1] + m[11] * v[2] + m[15] * v[3],
+    ]
+}
+
+fn mat4_invert_f64(m: [f64; 16]) -> Option<[f64; 16]> {
+    let mut aug = [[0.0_f64; 8]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            aug[r][c] = m[c * 4 + r];
+        }
+        aug[r][4 + r] = 1.0;
+    }
+    for i in 0..4 {
+        let mut pivot = i;
+        let mut best = aug[i][i].abs();
+        for (r, row) in aug.iter().enumerate().skip(i + 1) {
+            if row[i].abs() > best {
+                best = row[i].abs();
+                pivot = r;
+            }
+        }
+        if best < 1e-12 {
+            return None;
+        }
+        aug.swap(i, pivot);
+        let div = aug[i][i];
+        for v in &mut aug[i] {
+            *v /= div;
+        }
+        for r in 0..4 {
+            if r != i {
+                let factor = aug[r][i];
+                let row_i = aug[i];
+                for c in 0..8 {
+                    aug[r][c] -= factor * row_i[c];
+                }
+            }
+        }
+    }
+    let mut inv = [0.0; 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            inv[c * 4 + r] = aug[r][4 + c];
+        }
+    }
+    Some(inv)
+}
+
+#[derive(Clone, Debug)]
+struct CameraProjector {
+    camera: mod_api::Camera,
+    size: [f32; 2],
+}
+
+impl CameraProjector {
+    fn project(&self, world: [f64; 3]) -> Option<[f64; 2]> {
+        let view_m = self.camera.view.map(f64::from);
+        let proj_m = self.camera.projection.map(f64::from);
+        let rel = [
+            world[0] - self.camera.position[0],
+            world[1] - self.camera.position[1],
+            world[2] - self.camera.position[2],
+            1.0,
+        ];
+        let v = mat4_mul_vec_f64(view_m, rel);
+        let clip = mat4_mul_vec_f64(proj_m, v);
+        if clip[3] <= f64::from(self.camera.near).max(0.01) {
+            return None;
+        }
+        let x = clip[0] / clip[3];
+        let y = clip[1] / clip[3];
+        Some([
+            (x * 0.5 + 0.5) * f64::from(self.size[0]),
+            (1.0 - (y * 0.5 + 0.5)) * f64::from(self.size[1]),
+        ])
+    }
+
+    fn unproject_ray(&self, sx: f64, sy: f64) -> Option<([f64; 3], [f64; 3])> {
+        let w = f64::from(self.size[0]).max(1.0);
+        let h = f64::from(self.size[1]).max(1.0);
+        let ndc_x = (sx / w) * 2.0 - 1.0;
+        let ndc_y = 1.0 - (sy / h) * 2.0;
+        let vp = mat4_mul_f64(
+            self.camera.projection.map(f64::from),
+            self.camera.view.map(f64::from),
+        );
+        let inv = mat4_invert_f64(vp)?;
+        let near_h = mat4_mul_vec_f64(inv, [ndc_x, ndc_y, -1.0, 1.0]);
+        let far_h = mat4_mul_vec_f64(inv, [ndc_x, ndc_y, 1.0, 1.0]);
+        if near_h[3].abs() < 1e-12 || far_h[3].abs() < 1e-12 {
+            return None;
+        }
+        let near = [
+            near_h[0] / near_h[3],
+            near_h[1] / near_h[3],
+            near_h[2] / near_h[3],
+        ];
+        let far = [
+            far_h[0] / far_h[3],
+            far_h[1] / far_h[3],
+            far_h[2] / far_h[3],
+        ];
+        let d = [far[0] - near[0], far[1] - near[1], far[2] - near[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if len <= 1e-9 {
+            return None;
+        }
+        Some((self.camera.position, [d[0] / len, d[1] / len, d[2] / len]))
+    }
+
+    fn pick_block(
+        &self,
+        sx: f64,
+        sy: f64,
+        base_y: f64,
+        cov: &maps::Coverage,
+        dim: Dimension,
+        layer: Layer,
+    ) -> [i32; 2] {
+        if let Some((origin, dir)) = self.unproject_ray(sx, sy) {
+            if dir[1].abs() > 1e-5 {
+                let top_y = (base_y + 96.0).round() as i32;
+                let bot_y = (base_y - 48.0).round() as i32;
+                for y in (bot_y..=top_y).rev() {
+                    let t = (f64::from(y) - origin[1]) / dir[1];
+                    if t > 0.0 && t < 512.0 {
+                        let wx = origin[0] + dir[0] * t;
+                        let wz = origin[2] + dir[2] * t;
+                        let b = [wx.floor() as i32, wz.floor() as i32];
+                        if let Some(h) = cov.detailed_height(dim, layer, b)
+                            && h >= y
+                        {
+                            return b;
+                        }
+                    }
+                }
+                let t = (base_y - origin[1]) / dir[1];
+                if t > 0.0 && t < 512.0 {
+                    return [
+                        (origin[0] + dir[0] * t).floor() as i32,
+                        (origin[2] + dir[2] * t).floor() as i32,
+                    ];
+                }
+            }
+            return [origin[0].floor() as i32, origin[2].floor() as i32];
+        }
+        [0, 0]
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MapProjector<'a> {
+    Flat(&'a View),
+    Camera3D(&'a CameraProjector),
+}
+
+impl MapProjector<'_> {
+    fn screen_at_3d(&self, x: f64, y: f64, z: f64) -> Option<[f64; 2]> {
+        match *self {
+            Self::Flat(view) => Some(view.screen_at([x, z])),
+            Self::Camera3D(cam) => cam.project([x, y, z]),
+        }
+    }
+
+    fn bpp(&self) -> f64 {
+        match *self {
+            Self::Flat(view) => view.span[0] / view.width.max(1) as f64,
+            Self::Camera3D(_) => 0.35,
+        }
+    }
+}
+
 fn draw_map_screen(
     host: &dyn ClientHost,
     draw: &mut dyn DrawContext,
@@ -2485,35 +2817,55 @@ fn draw_map_screen(
     mouse: [f32; 2],
 ) {
     let [sw, sh] = draw.size();
-    draw.fill([0.0, 0.0, sw, sh], 0xff181b20);
     let rect = map_rect(sw, sh);
     let dim = effective_dimension(settings.world_dimension, st.actual_dimension);
     let layer = active_layer(dim, st.player_pos[1]);
     let view = large_view(st.session, dim, layer, &st.camera, rect);
+    let cov = controller.maps.coverage();
+    let cam3d = (st.iso_cam_active && dim == st.actual_dimension)
+        .then(|| host.camera())
+        .flatten()
+        .map(|camera| CameraProjector {
+            camera,
+            size: [sw, sh],
+        });
+    let proj = match &cam3d {
+        Some(c) => MapProjector::Camera3D(c),
+        None => MapProjector::Flat(&view),
+    };
 
-    let mut has_terrain = false;
-    if let Some(atlas) =
-        textures::uploaded_atlas().filter(|a| a.matches_scope(st.session, dim, layer))
+    if cam3d.is_some() {
+        // Real 3D game world renders directly behind the screen with full shaders & textures.
+        // Add a subtle top backdrop so dimension tabs and buttons remain legible over bright sky.
+        draw.fill([0.0, 0.0, sw, 32.0], 0x80101216);
+    } else {
+        draw.fill([0.0, 0.0, sw, sh], 0xff181b20);
+        let mut has_terrain = false;
+        if let Some(atlas) =
+            textures::uploaded_atlas().filter(|a| a.matches_scope(st.session, dim, layer))
+        {
+            has_terrain = !atlas.chunks.is_empty() || !atlas.coarse.is_empty();
+            draw_map_scene(draw, &atlas, &view, rect);
+        }
+        if !has_terrain {
+            draw_loading_banner(
+                draw,
+                [sw, sh],
+                tr(
+                    "Loading map",
+                    "Загрузка карты",
+                    "Chargement de la carte",
+                    "Cargando el mapa",
+                    "Karte wird geladen",
+                ),
+            );
+        }
+    }
+
+    // World border overlay (2D mode only; vanilla renders world border directly in 3D).
+    if cam3d.is_none()
+        && let Some([min_x, min_z, max_x, max_z]) = st.sampler.world_border()
     {
-        has_terrain = !atlas.chunks.is_empty() || !atlas.coarse.is_empty();
-        draw_map_scene(draw, &atlas, &view, rect);
-    }
-    if !has_terrain {
-        draw_loading_banner(
-            draw,
-            [sw, sh],
-            tr(
-                "Loading map",
-                "Загрузка карты",
-                "Chargement de la carte",
-                "Cargando el mapa",
-                "Karte wird geladen",
-            ),
-        );
-    }
-
-    // World border overlay.
-    if let Some([min_x, min_z, max_x, max_z]) = st.sampler.world_border() {
         let scale = if dim == Dimension::Nether { 0.125 } else { 1.0 };
         let a = view.screen_at([min_x * scale, min_z * scale]);
         let b = view.screen_at([max_x * scale, max_z * scale]);
@@ -2528,7 +2880,7 @@ fn draw_map_screen(
     }
 
     // Optional chunk render & LOD distance borders on world map.
-    if settings.render_borders && dim == st.actual_dimension {
+    if settings.render_borders && dim == st.actual_dimension && cam3d.is_none() {
         draw_map_render_borders(
             draw,
             st,
@@ -2539,17 +2891,29 @@ fn draw_map_screen(
         );
     }
 
-    // Hovered block highlight: crisp empty black square outline when zoomed in enough
-    // to target individual blocks (or whenever a context menu is pinned to a block).
-    let highlight_block = st.menu.map(|m| (m.block, true)).or_else(|| {
-        inside(mouse, rect).then(|| {
-            (
-                view.block_at(f64::from(mouse[0]), f64::from(mouse[1])),
-                false,
-            )
+    let hover_block = if inside(mouse, rect) {
+        Some(match &cam3d {
+            Some(c) => c.pick_block(
+                f64::from(mouse[0]),
+                f64::from(mouse[1]),
+                st.iso_base_y,
+                &cov,
+                dim,
+                layer,
+            ),
+            None => view.block_at(f64::from(mouse[0]), f64::from(mouse[1])),
         })
-    });
-    if let Some((hb, forced)) = highlight_block {
+    } else {
+        None
+    };
+
+    // Hovered block highlight in 2D mode.
+    if cam3d.is_none()
+        && let Some((hb, forced)) = st
+            .menu
+            .map(|m| (m.block, true))
+            .or_else(|| hover_block.map(|b| (b, false)))
+    {
         let p0 = view.screen_at([f64::from(hb[0]), f64::from(hb[1])]);
         let p1 = view.screen_at([f64::from(hb[0]) + 1.0, f64::from(hb[1]) + 1.0]);
         let raw_w = (p1[0] - p0[0]).abs() as f32;
@@ -2580,7 +2944,13 @@ fn draw_map_screen(
         if pdim != dim {
             continue;
         }
-        let sp = view.screen_at([f64::from(at[0]) + 0.5, f64::from(at[2]) + 0.5]);
+        let Some(sp) = proj.screen_at_3d(
+            f64::from(at[0]) + 0.5,
+            f64::from(at[1]) + 1.0,
+            f64::from(at[2]) + 0.5,
+        ) else {
+            continue;
+        };
         let pt = [sp[0] as f32, sp[1] as f32];
         if inside(pt, rect) {
             let _ = appearance::portal_marker(draw, kind, pt);
@@ -2589,12 +2959,12 @@ fn draw_map_screen(
 
     // Living entities on map (diamonds with optional height arrow & text label).
     if settings.show_entities && dim == st.actual_dimension {
-        draw_world_map_entities(draw, &st, &settings, &view, rect);
+        draw_world_map_entities(draw, st, settings, &proj, rect);
     }
 
     // Other players on map (cyan markers, green/hidden for friends).
     if settings.show_players && dim == st.actual_dimension {
-        draw_world_map_players(draw, &st, &view, rect);
+        draw_world_map_players(draw, st, &proj, rect);
     }
 
     // Waypoints on map (with smooth frame-rate-independent pill expansion on hover).
@@ -2604,7 +2974,7 @@ fn draw_map_screen(
         &st.waypoints,
         &st.waypoint_labels,
         dim,
-        &view,
+        &proj,
         rect,
         mouse,
         st.menu.is_none() && st.info.is_none() && st.share.is_none(),
@@ -2615,28 +2985,36 @@ fn draw_map_screen(
         .map_or([st.player_pos[0], st.player_pos[2]], |c| {
             [c[0] as f64, c[2] as f64]
         });
-    let pp = view.screen_at(converted);
-    let p_screen = [pp[0] as f32, pp[1] as f32];
-    let shade = if dim == st.actual_dimension {
-        MarkerShade::Normal
-    } else {
-        MarkerShade::OtherDimension
-    };
-    if inside(p_screen, rect) {
-        let rad = (st.player_yaw as f64 + 180.0).to_radians();
-        let fwd = [rad.sin() as f32, -rad.cos() as f32];
-        let world_bpp = (view.span[0] / view.width.max(1) as f64).max(1.0) as f32;
-        let zoom_scale = (1.0 / world_bpp.powf(0.25)).clamp(0.70, 1.0);
-        if !appearance::player_marker(draw, settings, p_screen, fwd, 16.0 * zoom_scale, shade) {
-            draw_classic_arrow_sized(draw, p_screen, fwd, PLAYER_ARROW, 10.0 * zoom_scale);
+    if let Some(pp) = proj.screen_at_3d(converted[0], st.player_pos[1] + 1.8, converted[1]) {
+        let p_screen = [pp[0] as f32, pp[1] as f32];
+        let shade = if dim == st.actual_dimension {
+            MarkerShade::Normal
+        } else {
+            MarkerShade::OtherDimension
+        };
+        if inside(p_screen, rect) {
+            let fwd = if cam3d.is_some() {
+                iso_heading_dir(st.player_yaw)
+            } else {
+                let rad = (st.player_yaw as f64 + 180.0).to_radians();
+                [rad.sin() as f32, -rad.cos() as f32]
+            };
+            let world_bpp = proj.bpp().max(1.0) as f32;
+            let zoom_scale = (1.0 / world_bpp.powf(0.25)).clamp(0.70, 1.0);
+            if !appearance::player_marker(draw, settings, p_screen, fwd, 16.0 * zoom_scale, shade) {
+                draw_classic_arrow_sized(draw, p_screen, fwd, PLAYER_ARROW, 10.0 * zoom_scale);
+            }
+        } else if let Some((pos, dir)) = edge_indicator(p_screen, rect) {
+            draw_classic_arrow(draw, pos, dir, PLAYER_ARROW);
         }
-    } else if let Some((pos, dir)) = edge_indicator(p_screen, rect) {
-        draw_classic_arrow(draw, pos, dir, PLAYER_ARROW);
     }
 
-    // Highlight hovered block & chunk outline.
-    if st.menu.is_none() && st.info.is_none() && inside(mouse, rect) {
-        let block = view.block_at(f64::from(mouse[0]), f64::from(mouse[1]));
+    // Highlight hovered chunk outline in 2D mode.
+    if cam3d.is_none()
+        && st.menu.is_none()
+        && st.info.is_none()
+        && let Some(block) = hover_block
+    {
         let cx = block[0].div_euclid(16) * 16;
         let cz = block[1].div_euclid(16) * 16;
         let a = view.screen_at([cx as f64, cz as f64]);
@@ -2654,8 +3032,13 @@ fn draw_map_screen(
         draw.fill([cr[0] + cr[2], cr[1], 1.0, cr[3]], 0x4affffff);
     }
 
-    // Compass/axis directions along the world map edge.
-    draw_directions(draw, rect, 0.0, false, true, settings);
+    // Compass/axis directions along the world map edge (rotated -45° in isometric view).
+    let dir_angle = if cam3d.is_some() {
+        -std::f64::consts::FRAC_PI_4
+    } else {
+        0.0
+    };
+    draw_directions(draw, rect, dir_angle, false, true, settings);
 
     // Dimension tabs.
     for (i, d) in Dimension::ALL.into_iter().enumerate() {
@@ -2717,11 +3100,11 @@ fn draw_map_screen(
         32.0,
         u32::MAX,
     );
-    let block = view.block_at(f64::from(mouse[0]), f64::from(mouse[1]));
+    let block =
+        hover_block.unwrap_or_else(|| view.block_at(f64::from(mouse[0]), f64::from(mouse[1])));
     if inside(mouse, rect) {
         controller.maps.inspect(st.session, dim, layer, block);
     }
-    let cov = controller.maps.coverage();
     let detailed_h = cov.detailed_height(dim, layer, block);
     let lod_sample = cov.lod_sample(dim, layer, block);
     let has_detailed = cov.detailed_at(dim, layer, block) || detailed_h.is_some();
@@ -2760,6 +3143,10 @@ fn draw_map_screen(
         0xffa8d4ff,
         true,
     );
+    if cam3d.is_some() {
+        let iso_x = zoom_x + draw.text_width(&zoom_text) + 8.0;
+        draw.text("ISO", [iso_x.round(), footer[1] + 6.0], 0xffffd45c, true);
+    }
     let biome_id = cov
         .detailed_biome(dim, layer, block)
         .map(|b| b.to_string())
@@ -3884,13 +4271,14 @@ fn draw_preview_screen(
             0xffb0b0b0,
         );
     }
+    let preview_proj = MapProjector::Flat(&view);
     draw_map_waypoints(
         draw,
         &mut preview.hover,
         &preview.waypoints,
         &preview.labels,
         preview.dimension,
-        &view,
+        &preview_proj,
         rect,
         mouse,
         preview.menu.is_none() && preview.info.is_none() && preview.form.is_none(),
@@ -4488,7 +4876,7 @@ fn preview_press(
             &preview.waypoints,
             &preview.labels,
             preview.dimension,
-            &view,
+            &MapProjector::Flat(&view),
             rect,
             mouse,
             |s| host.text_width(&mod_api::Text::literal(s)).unwrap_or(0) as f32,
@@ -4920,7 +5308,7 @@ fn waypoint_at_screen<'a>(
     waypoints: &'a [Waypoint],
     labels: &[String],
     dim: Dimension,
-    view: &View,
+    proj: &MapProjector<'_>,
     rect: [f32; 4],
     mouse: [f32; 2],
     measure: impl Fn(&str) -> f32,
@@ -4933,7 +5321,13 @@ fn waypoint_at_screen<'a>(
         if wp.dimension != dim {
             continue;
         }
-        let sp = view.screen_at([f64::from(wp.x) + 0.5, f64::from(wp.z) + 0.5]);
+        let Some(sp) = proj.screen_at_3d(
+            f64::from(wp.x) + 0.5,
+            f64::from(wp.y) + 1.0,
+            f64::from(wp.z) + 0.5,
+        ) else {
+            continue;
+        };
         let [px, py] = [(sp[0] as f32).round(), (sp[1] as f32).round()];
         if !inside([px, py], rect) {
             continue;
@@ -5239,16 +5633,18 @@ fn draw_world_map_entities(
     draw: &mut dyn DrawContext,
     st: &State,
     settings: &Settings,
-    view: &View,
+    proj: &MapProjector<'_>,
     rect: [f32; 4],
 ) {
     let player_y = st.player_pos[1];
-    let bpp = view.span[0] / view.width.max(1) as f64;
+    let bpp = proj.bpp();
     let zoom_scale = (1.0 / (bpp as f32).max(1.0).sqrt()).clamp(0.45, 1.0);
     let unit = 0.85 * zoom_scale;
     let show_labels = settings.entity_labels && bpp <= 2.5;
     for entity in &st.entities {
-        let sp = view.screen_at([entity.pos[0], entity.pos[2]]);
+        let Some(sp) = proj.screen_at_3d(entity.pos[0], entity.pos[1] + 0.5, entity.pos[2]) else {
+            continue;
+        };
         let pt = [sp[0] as f32, sp[1] as f32];
         if !inside(pt, rect) {
             continue;
@@ -5480,13 +5876,20 @@ fn draw_minimap_players(
     }
 }
 
-fn draw_world_map_players(draw: &mut dyn DrawContext, st: &State, view: &View, rect: [f32; 4]) {
+fn draw_world_map_players(
+    draw: &mut dyn DrawContext,
+    st: &State,
+    proj: &MapProjector<'_>,
+    rect: [f32; 4],
+) {
     let player_y = st.player_pos[1];
-    let bpp = view.span[0] / view.width.max(1) as f64;
+    let bpp = proj.bpp();
     let zoom_scale = (1.0 / (bpp as f32).max(1.0).sqrt()).clamp(0.5, 1.0);
     let unit = 0.9 * zoom_scale;
     for p in &st.players {
-        let sp = view.screen_at([p.pos[0], p.pos[2]]);
+        let Some(sp) = proj.screen_at_3d(p.pos[0], p.pos[1] + 0.5, p.pos[2]) else {
+            continue;
+        };
         let pt = [sp[0] as f32, sp[1] as f32];
         if !inside(pt, rect) {
             continue;
@@ -5510,7 +5913,7 @@ fn draw_map_waypoints(
     waypoints: &[Waypoint],
     labels: &[String],
     dim: Dimension,
-    view: &View,
+    proj: &MapProjector<'_>,
     rect: [f32; 4],
     mouse: [f32; 2],
     active: bool,
@@ -5526,7 +5929,13 @@ fn draw_map_waypoints(
             if wp.dimension != dim {
                 continue;
             }
-            let sp = view.screen_at([f64::from(wp.x) + 0.5, f64::from(wp.z) + 0.5]);
+            let Some(sp) = proj.screen_at_3d(
+                f64::from(wp.x) + 0.5,
+                f64::from(wp.y) + 1.0,
+                f64::from(wp.z) + 0.5,
+            ) else {
+                continue;
+            };
             let [px, py] = [(sp[0] as f32).round(), (sp[1] as f32).round()];
             if !inside([px, py], rect) {
                 continue;
@@ -5564,7 +5973,13 @@ fn draw_map_waypoints(
         if wp.dimension != dim {
             continue;
         }
-        let sp = view.screen_at([f64::from(wp.x) + 0.5, f64::from(wp.z) + 0.5]);
+        let Some(sp) = proj.screen_at_3d(
+            f64::from(wp.x) + 0.5,
+            f64::from(wp.y) + 1.0,
+            f64::from(wp.z) + 0.5,
+        ) else {
+            continue;
+        };
         let [px, py] = [(sp[0] as f32).round(), (sp[1] as f32).round()];
         if !inside([px, py], rect) {
             continue;
@@ -6314,7 +6729,7 @@ fn settings_layout(sw: f32, scroll_px: f32, friend_count: usize) -> SettingsLayo
             "Mapa del mundo y rendimiento",
             "Weltkarte & Leistung",
         ),
-        &[8, 9, 10, 24, 25, 31],
+        &[8, 9, 10, 24, 25, 31, 34],
         &mut sections,
         &mut buttons,
         &mut y,
@@ -6440,6 +6855,13 @@ fn settings_button_text(
         ),
         32 => tr("Show players", "Игроки", "Joueurs", "Jugadores", "Spieler"),
         33 => tr("Friends", "Друзья", "Amis", "Amigos", "Freunde"),
+        34 => tr(
+            "Isometric view",
+            "Изометрический вид",
+            "Vue isométrique",
+            "Vista isométrica",
+            "Isometrische Ansicht",
+        ),
         _ => "",
     };
     format!("{name}: {val}")
@@ -7241,7 +7663,7 @@ mod tests {
             std::slice::from_ref(&wp),
             &["BC".to_owned()],
             Dimension::Overworld,
-            &view,
+            &MapProjector::Flat(&view),
             rect,
             [404.0, 202.0],
             |s| s.len() as f32 * 6.0,
@@ -7319,7 +7741,7 @@ mod tests {
         assert_eq!(layout.markers.len(), 11);
         assert_eq!(layout.colors.len(), 3);
         assert_eq!(layout.friend_chips.len(), 3);
-        assert_eq!(layout.buttons.len(), 25);
+        assert_eq!(layout.buttons.len(), 26);
         for (i, a) in layout.buttons.iter().enumerate() {
             for b in layout.buttons.iter().skip(i + 1) {
                 let overlap_x =
@@ -7426,5 +7848,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn iso_camera_pose_and_ray_math_are_consistent() {
+        let mut settings = Settings::default();
+        assert!(!iso_zoom_active(&settings, 0.25));
+        settings.isometric_view = true;
+        assert!(iso_zoom_active(&settings, 0.25));
+        assert!(iso_zoom_active(&settings, ISO_ZOOM_THRESHOLD));
+        assert!(!iso_zoom_active(&settings, 0.5));
+
+        let (pos, yaw, pitch) = iso_camera_pose_for([10.0, 20.0], 64.0, 0.25);
+        assert_eq!(yaw, ISO_YAW_DEG);
+        assert_eq!(pitch, ISO_PITCH_DEG);
+        assert!(pos[1] > 100.0, "aerial camera must sit high above target");
+        assert!(pos[0] > 10.0 && pos[2] > 20.0, "camera sits SE of target");
+
+        // Matrix inverse sanity check.
+        let id = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let inv = mat4_invert_f64(id).expect("identity is invertible");
+        for i in 0..16 {
+            assert!((inv[i] - id[i]).abs() < 1e-12);
+        }
+
+        // Heading vector stays unit length.
+        for y in [0.0_f32, 45.0, 90.0, 180.0, -135.0] {
+            let h = iso_heading_dir(y);
+            assert!((h[0].hypot(h[1]) - 1.0).abs() < 1e-4);
+        }
+
+        // Pan delta scales with zoom and stays finite.
+        let d = iso_pan_world_delta(0.25, [40.0, -20.0]);
+        assert!(d[0].is_finite() && d[1].is_finite() && (d[0].hypot(d[1]) > 1.0));
     }
 }

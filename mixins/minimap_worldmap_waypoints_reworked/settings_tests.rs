@@ -162,7 +162,7 @@ macro_rules! define_tests {
                         let before=selected;assert!(!selected.select_option(button,options.len()));assert_eq!(selected,before);
                     }
                 }
-                for action in [6,18,19,34,usize::MAX] {assert!(Settings::options(action).is_empty());assert_eq!(Settings::default().option_index(action),None);}
+                for action in [6,18,19,35,usize::MAX] {assert!(Settings::options(action).is_empty());assert_eq!(Settings::default().option_index(action),None);}
             }
             #[test]
             fn changing_marker_variants_activates_the_shape_and_preserves_saved_choices() {
@@ -1015,6 +1015,28 @@ macro_rules! define_tests {
                 assert_eq!(decoded, s);
                 assert!(!decoded.show_entities);
                 assert!(decoded.entity_labels);
+            }
+
+            #[test]
+            fn isometric_view_setting_roundtrips_and_persists() {
+                let mut s = Settings::default();
+                assert!(!s.isometric_view);
+                assert_eq!(s.option_index(34), Some(0));
+                assert!(s.select_option(34, 1));
+                assert!(s.isometric_view);
+                assert_eq!(s.option_index(34), Some(1));
+                let decoded = Settings::decode(&s.encode());
+                assert!(decoded.isometric_view);
+                assert_eq!(decoded, s);
+
+                let directory = scratch();
+                let controller = Controller::open(directory.clone());
+                assert!(controller.change_option(34, 1));
+                assert!(controller.settings().isometric_view);
+                controller.shutdown();
+                let saved = read_settings(&directory.join(SETTINGS_FILE)).unwrap();
+                assert!(saved.isometric_view);
+                fs::remove_dir_all(directory).unwrap();
             }
         }
     };

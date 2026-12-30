@@ -387,6 +387,18 @@
       "hash": "de0484764c6428ceebb240587e9a259e"
     },
     {
+      "id": "handle:ItemDisplayContext::ALL",
+      "hash": "260f8bf913ede654e19e95df9b6527dc"
+    },
+    {
+      "id": "handle:ItemDisplayContext::from_name",
+      "hash": "a42005d1957f4119f61fa5f40e605e54"
+    },
+    {
+      "id": "handle:ItemDisplayContext::name",
+      "hash": "212dc4d3de138810b711823f2d6689b1"
+    },
+    {
       "id": "handle:ItemKey::id",
       "hash": "243ae413f163c597d8f150188027b933"
     },
@@ -759,6 +771,42 @@
       "hash": "8ae83a8910d9b7357ef9e3026e184e52"
     },
     {
+      "id": "hook:camera_detached",
+      "hash": "eb2c1a6abd4f84b72fca4b77f8191bea"
+    },
+    {
+      "id": "hook:camera_pose",
+      "hash": "a8bfb96d83f7db7973ec8f2c7eaba5f7"
+    },
+    {
+      "id": "hook:camera_pose.partial",
+      "hash": "bfebbbb608c983ebf45cb01003a65318"
+    },
+    {
+      "id": "hook:camera_pose.pitch",
+      "hash": "bfebbbb608c983ebf45cb01003a65318"
+    },
+    {
+      "id": "hook:camera_pose.position",
+      "hash": "53f3693a16fb8caff6cea66d53a5234c"
+    },
+    {
+      "id": "hook:camera_pose.yaw",
+      "hash": "bfebbbb608c983ebf45cb01003a65318"
+    },
+    {
+      "id": "hook:camera_submersion",
+      "hash": "91386c85ed06508573fb62156767fa75"
+    },
+    {
+      "id": "hook:camera_submersion.camera",
+      "hash": "f98f7d9b2d2ae210f6922ffb07baacc1"
+    },
+    {
+      "id": "hook:camera_submersion.fog_type",
+      "hash": "dbd387d91005da9f5a3d164a1f6de512"
+    },
+    {
       "id": "hook:client_chat_received",
       "hash": "b4fe1dfcd555df503198ca6a14e24014"
     },
@@ -955,6 +1003,22 @@
       "hash": "8239d039de47eb10b771751d5b8139df"
     },
     {
+      "id": "hook:render_gui_pre",
+      "hash": "b4fe1dfcd555df503198ca6a14e24014"
+    },
+    {
+      "id": "hook:render_hand",
+      "hash": "b4fe1dfcd555df503198ca6a14e24014"
+    },
+    {
+      "id": "hook:render_hand.draw",
+      "hash": "1ab3f4772894581baddedd9c06f73268"
+    },
+    {
+      "id": "hook:render_hand.render",
+      "hash": "376c131eb724c1954acb49126b62c63e"
+    },
+    {
       "id": "hook:rotate",
       "hash": "b80999ff6c2ea79f738262dcb9393e07"
     },
@@ -1111,6 +1175,54 @@
       "hash": "dd5820eaf44c3c9cddcad4d85933fca4"
     },
     {
+      "id": "method:BlockEntityDrawContext::block",
+      "hash": "c03c86b26c7a9309cc94df993f5ac8c9"
+    },
+    {
+      "id": "method:BlockEntityDrawContext::item",
+      "hash": "c469faec26c6d3da1164a985cc42b90a"
+    },
+    {
+      "id": "method:BlockEntityDrawContext::keep",
+      "hash": "1c112253bd92958d9c0146a9e399dce0"
+    },
+    {
+      "id": "method:BlockEntityDrawContext::model",
+      "hash": "ae5363b1896ecb233b932ff2b3e9a4ca"
+    },
+    {
+      "id": "method:BlockEntityDrawContext::partial",
+      "hash": "64c393eb00f98fa40c7201d79d4d5fdc"
+    },
+    {
+      "id": "method:BlockEntityDrawContext::pop",
+      "hash": "886011ccec1d61087f70220d4cbed329"
+    },
+    {
+      "id": "method:BlockEntityDrawContext::push",
+      "hash": "55500d88749293c88ebccf8a618ee3c2"
+    },
+    {
+      "id": "method:BlockEntityDrawContext::quad",
+      "hash": "79ece2e61d8347867b47712f1efab418"
+    },
+    {
+      "id": "method:BlockEntityDrawContext::scale",
+      "hash": "dd7dea7c09c44888520ceb7d4002621a"
+    },
+    {
+      "id": "method:BlockEntityDrawContext::text",
+      "hash": "101de4231f8a8febd9fe1e4d1b12cf21"
+    },
+    {
+      "id": "method:BlockEntityDrawContext::text_width",
+      "hash": "33e2844e900fd7fdf9459cc04ac51ff8"
+    },
+    {
+      "id": "method:BlockEntityDrawContext::translate",
+      "hash": "a74ad08a6f8a868e309b946a652d34f2"
+    },
+    {
       "id": "method:ClientSession::client_language",
       "hash": "dc574bdc8c40c0d76c4b6c5fe54df648"
     },
@@ -1195,6 +1307,18 @@
       "hash": "4fab77f1c6734e8b12e2bfbdd11d76de"
     },
     {
+      "id": "method:Hooks::camera_detached",
+      "hash": "d638602f5f93f8a43d54a619a200a1c1"
+    },
+    {
+      "id": "method:Hooks::camera_pose",
+      "hash": "593480112e636a389b989398e86fc1bd"
+    },
+    {
+      "id": "method:Hooks::camera_submersion",
+      "hash": "f782b76bdc36cc5edff01a4271e2625e"
+    },
+    {
       "id": "method:Hooks::client_chat_received",
       "hash": "5101da811f78be31eba33c7cbbf697f0"
     },
@@ -1265,6 +1389,14 @@
     {
       "id": "method:Hooks::render_gui_post",
       "hash": "241b3c1d1dd801baef1a4613c2ba678f"
+    },
+    {
+      "id": "method:Hooks::render_gui_pre",
+      "hash": "2c8ec88809ce2a12faaf3f526c6a5afd"
+    },
+    {
+      "id": "method:Hooks::render_hand",
+      "hash": "64366786d4d1c94304b116668768cf2d"
     },
     {
       "id": "method:Hooks::screen_char_typed_pre",
@@ -1843,6 +1975,10 @@
       "hash": "ffa293f3e64b4a685d6066e684cf0eeb"
     },
     {
+      "id": "trait:BlockEntityDrawContext",
+      "hash": "e2cde1a0bfba965c2c15677b5bc613cc"
+    },
+    {
       "id": "trait:ClientHost",
       "hash": "61a7d7c2aae004ff03e2ad1c845b864d"
     },
@@ -2057,6 +2193,10 @@
         "PartialEq"
       ],
       "built": "none"
+    },
+    {
+      "id": "type:BiomeEffects.fog",
+      "hash": "3359a0ab7756e72ba6c1221c82fe7802"
     },
     {
       "id": "type:BiomeEffects.water",
@@ -2317,6 +2457,10 @@
       "hash": "864529e991c7fe3ababdb9c4040bde28"
     },
     {
+      "id": "type:Camera.pitch",
+      "hash": "864529e991c7fe3ababdb9c4040bde28"
+    },
+    {
       "id": "type:Camera.position",
       "hash": "0242cd1cd580daca9a0297255606060b"
     },
@@ -2331,6 +2475,61 @@
     {
       "id": "type:Camera.yaw",
       "hash": "864529e991c7fe3ababdb9c4040bde28"
+    },
+    {
+      "id": "type:CameraDetachedEvent",
+      "hash": "af9ca6ca069faa7a811f2bd91230fdc1",
+      "built": "full",
+      "fields_hash": "e3b0c44298fc1c149afbf4c8996fb924",
+      "built_at": "src/minimap_container_tests.rs:402"
+    },
+    {
+      "id": "type:CameraPoseEvent",
+      "hash": "b85c928b116ba7e2e6348f4381fa8060",
+      "built": "full",
+      "fields_hash": "546205e1f285f2a4be96633546f58a3f",
+      "fields": [
+        "partial",
+        "position",
+        "yaw",
+        "pitch"
+      ],
+      "built_at": "src/minimap_container_tests.rs:402"
+    },
+    {
+      "id": "type:CameraPoseEvent.partial",
+      "hash": "60aa7d35b4ee22aa64e22b162f0e04fd"
+    },
+    {
+      "id": "type:CameraPoseEvent.pitch",
+      "hash": "60aa7d35b4ee22aa64e22b162f0e04fd"
+    },
+    {
+      "id": "type:CameraPoseEvent.position",
+      "hash": "50520505965833c91fd29ddc89eabcde"
+    },
+    {
+      "id": "type:CameraPoseEvent.yaw",
+      "hash": "60aa7d35b4ee22aa64e22b162f0e04fd"
+    },
+    {
+      "id": "type:CameraSubmersionEvent",
+      "hash": "b85c928b116ba7e2e6348f4381fa8060",
+      "built": "full",
+      "fields_hash": "ce03ba6eb33f5076b485fcbddd940929",
+      "fields": [
+        "camera",
+        "fog_type"
+      ],
+      "built_at": "src/minimap_container_tests.rs:402"
+    },
+    {
+      "id": "type:CameraSubmersionEvent.camera",
+      "hash": "9364e69825cc203891a1e8bab8941fc0"
+    },
+    {
+      "id": "type:CameraSubmersionEvent.fog_type",
+      "hash": "2c8c8be9c7a78c47ba78b1118c87de0f"
     },
     {
       "id": "type:ChatFilter",
@@ -3036,6 +3235,25 @@
       "hash": "9c2b37964b2c3ac467c476d8ffed2deb"
     },
     {
+      "id": "type:FogType",
+      "hash": "85958b59fb05f261aa3bac30687fcc59",
+      "impls": [
+        "Clone",
+        "Copy",
+        "Debug",
+        "Eq",
+        "PartialEq"
+      ]
+    },
+    {
+      "id": "type:FogType.Atmospheric",
+      "hash": "c15c216233c952c5f5895e8abc41011b"
+    },
+    {
+      "id": "type:FogType.Water",
+      "hash": "c15c216233c952c5f5895e8abc41011b"
+    },
+    {
       "id": "type:GameMode",
       "hash": "b175cf54c028e9cae9adac85c6e3c4fe",
       "impls": [
@@ -3159,6 +3377,31 @@
       ]
     },
     {
+      "id": "type:HandRender",
+      "hash": "b85c928b116ba7e2e6348f4381fa8060",
+      "built": "none"
+    },
+    {
+      "id": "type:HandRender.partial",
+      "hash": "58d5ca57867aedd484516da24c622645"
+    },
+    {
+      "id": "type:HandRender.player",
+      "hash": "0e3e1425e912c58f0951af16b93abc68"
+    },
+    {
+      "id": "type:HandRender.rotation",
+      "hash": "654f0db40f3c67480477413855f27ff3"
+    },
+    {
+      "id": "type:HandRender.scale",
+      "hash": "58d5ca57867aedd484516da24c622645"
+    },
+    {
+      "id": "type:HandRender.stack",
+      "hash": "8002975392d85e51f51a1dd052e89132"
+    },
+    {
       "id": "type:Heightmap",
       "hash": "6fa6b9ef5c0ec4cda16800c710d41145",
       "impls": [
@@ -3255,6 +3498,26 @@
     {
       "id": "type:ItemBar.width",
       "hash": "4c1bbfc0ac3655f9cfa7e7a9ee0637c3"
+    },
+    {
+      "id": "type:ItemDisplayContext",
+      "hash": "6fa6b9ef5c0ec4cda16800c710d41145",
+      "impls": [
+        "Clone",
+        "Copy",
+        "Debug",
+        "Eq",
+        "Hash",
+        "PartialEq"
+      ]
+    },
+    {
+      "id": "type:ItemDisplayContext.Fixed",
+      "hash": "5f66c834a6c15bd2983b2f12dbc8fa94"
+    },
+    {
+      "id": "type:ItemDisplayContext.None",
+      "hash": "5f66c834a6c15bd2983b2f12dbc8fa94"
     },
     {
       "id": "type:ItemKey",
@@ -3615,6 +3878,31 @@
       "hash": "a61100ef8f1be24de054a8f9a745236c"
     },
     {
+      "id": "type:ModelError",
+      "hash": "6fa6b9ef5c0ec4cda16800c710d41145",
+      "impls": [
+        "Clone",
+        "Copy",
+        "Debug",
+        "Eq",
+        "PartialEq"
+      ]
+    },
+    {
+      "id": "type:ModelRef",
+      "hash": "4ea2ff897957788f427a70b5ebcd6910",
+      "impls": [
+        "Clone",
+        "Copy",
+        "Debug",
+        "Eq",
+        "Fields",
+        "Hash",
+        "PartialEq"
+      ],
+      "built": "none"
+    },
+    {
       "id": "type:MouseButton",
       "hash": "6fbe2d8170993ab167be9b413f20e2b9",
       "impls": [
@@ -3828,6 +4116,36 @@
     {
       "id": "type:RenderGuiPostEvent.draw",
       "hash": "0fdbff7a233cc40955505a280c40d784"
+    },
+    {
+      "id": "type:RenderGuiPreEvent",
+      "hash": "af9ca6ca069faa7a811f2bd91230fdc1",
+      "built": "full",
+      "fields_hash": "52a5ae00b5a5e139cf7d1cfa63169ab3",
+      "fields": [
+        "cancelled"
+      ],
+      "built_at": "src/minimap_container_tests.rs:402"
+    },
+    {
+      "id": "type:RenderHandEvent",
+      "hash": "07bf73e929bbcd4f3da52b11c52daf12",
+      "built": "full",
+      "fields_hash": "3554ba615ad74dbce6d551fe0ac19258",
+      "fields": [
+        "render",
+        "draw",
+        "cancelled"
+      ],
+      "built_at": "src/minimap_container_tests.rs:402"
+    },
+    {
+      "id": "type:RenderHandEvent.draw",
+      "hash": "189ffe41e057e1f84228b013a9acc738"
+    },
+    {
+      "id": "type:RenderHandEvent.render",
+      "hash": "687bf9b94344bb5c7cd209527eafdef4"
     },
     {
       "id": "type:RenderShape",
@@ -4559,16 +4877,33 @@
         "Debug",
         "PartialEq"
       ],
-      "built": "none"
+      "built": "full",
+      "fields_hash": "4581c47a4f65360a8f903322d9172e29",
+      "fields": [
+        "factor",
+        "smooth",
+        "turn"
+      ],
+      "built_at": "src/lib.rs:454"
     },
     {
       "id": "type:Zoom.factor",
       "hash": "cefe1e78274f7bb4eef48af1e384ce88"
     },
     {
+      "id": "type:Zoom.smooth",
+      "hash": "1b76fca74336e4fe560ecddefa1864d5"
+    },
+    {
+      "id": "type:Zoom.turn",
+      "hash": "cefe1e78274f7bb4eef48af1e384ce88"
+    },
+    {
       "id": "type:ZoomEvent",
       "hash": "af9ca6ca069faa7a811f2bd91230fdc1",
-      "built": "none"
+      "built": "full",
+      "fields_hash": "e3b0c44298fc1c149afbf4c8996fb924",
+      "built_at": "src/minimap_container_tests.rs:402"
     },
     {
       "id": "type:block::block_metadata::BlockStateError",

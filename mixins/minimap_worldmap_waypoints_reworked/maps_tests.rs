@@ -2835,7 +2835,7 @@ macro_rules! define_tests {
                 // rebuilding a neighbour's relief shading or a parent overview must NOT
                 // overwrite previously rendered overviews with empty black holes.
                 let mut cache = Cache {
-                    limit: 512 * 1024, // Tight limit so eviction triggers quickly (~200 tiles).
+                    limit: 1024 * 1024, // Tight limit so eviction triggers after initial 16x16 setup.
                     ..Cache::default()
                 };
                 let biome: Arc<str> = Arc::from("minecraft:plains");
@@ -2883,7 +2883,8 @@ macro_rules! define_tests {
                         .is_some_and(|(_, o)| o.coverage.iter().all(|&c| c != 0)),
                     "level-2 overview should be fully covered before eviction"
                 );
-                // Now flood far-away chunks to force `trim()` to evict the original raw `Tile`s.
+                // Now tighten the RAM budget and flood far-away chunks to force `trim()` to evict the original raw `Tile`s.
+                cache.limit = 512 * 1024;
                 for cx in 100..500 {
                     cache.insert(Dimension::Overworld, Layer::Surface, [cx, 100], tile.clone());
                     cache.trim().unwrap();

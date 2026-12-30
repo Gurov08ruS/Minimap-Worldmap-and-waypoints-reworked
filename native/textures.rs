@@ -88,15 +88,24 @@ fn map_brightness_scales() -> &'static [f32; 256] {
     })
 }
 
-fn apply_map_brightness(rgba: &mut [u8]) {
+pub(crate) fn brighten_rgb(r: u8, g: u8, b: u8) -> [u8; 3] {
     let scales = map_brightness_scales();
+    let peak = r.max(g).max(b);
+    let s = scales[usize::from(peak)];
+    [
+        (f32::from(r) * s).round().clamp(0.0, 255.0) as u8,
+        (f32::from(g) * s).round().clamp(0.0, 255.0) as u8,
+        (f32::from(b) * s).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn apply_map_brightness(rgba: &mut [u8]) {
     for px in rgba.chunks_exact_mut(4) {
         if px[3] != 0 {
-            let peak = px[0].max(px[1]).max(px[2]);
-            let s = scales[usize::from(peak)];
-            px[0] = (f32::from(px[0]) * s).round().clamp(0.0, 255.0) as u8;
-            px[1] = (f32::from(px[1]) * s).round().clamp(0.0, 255.0) as u8;
-            px[2] = (f32::from(px[2]) * s).round().clamp(0.0, 255.0) as u8;
+            let [r, g, b] = brighten_rgb(px[0], px[1], px[2]);
+            px[0] = r;
+            px[1] = g;
+            px[2] = b;
         }
     }
 }

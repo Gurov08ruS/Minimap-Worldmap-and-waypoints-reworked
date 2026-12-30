@@ -1,5 +1,32 @@
 # Validation
 
+## 0.9.2 — Real 3D aerial isometric World Map camera
+
+Linux, signed Horizon Nightly `nightly-2026-12-28-a397cae`
+(`a397caeaceaf33013856fcc42e439022effa5edb`, Minecraft `26.4.1`, mixins
+`4b21053b491513f3991272cca1898e39889de06c`), SDK Rust `1.99.1`. Pure official
+SDK (`api = "0.2"`, zero `[[native.module]]` entries, zero `[[native.mixin]]`
+injections), shipping `native/uses.json` (125,433 bytes, schema 1, 923 entries,
+`made_for = a397caeaceaf33013856fcc42e439022effa5edb`, includes
+`hook:camera_pose`, `hook:camera_detached`, `hook:camera_submersion`,
+`hook:zoom`, `hook:render_gui_pre`, and `hook:render_hand`). `cargo-horizon-mod fits`
+verified `fbf1ec3  fits` against Dec 29 Nightly.
+
+Validation results:
+- `cargo fmt --all -- --check` and `rustfmt --edition 2024 --check --config skip_children=true native/*.rs` — passed.
+- `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` — passed.
+- `cargo test --workspace --locked --offline` — passed (167 runtime tests, 1 audit test, 3 manual benchmarks ignored), including `isometric_view_setting_roundtrips_and_persists` and stabilized `ram_only_eviction_preserves_rendered_overviews_without_black_holes`.
+- SDK crate `cargo test --lib --offline` (Rust `1.99.1`, against `a397cae` signed SDK) — passed (201 tests, 0 failed, 3 ignored), including `iso_camera_pose_and_ray_math_are_consistent`.
+- `python3 tools/test_template.py` — passed (pure-SDK 0-mixin check, deterministic packaging, `uses.json` schema/pin check, 5 locales / 149 keys each, installer fixture, stitched RGBA PNG icons, and `cargo-horizon-mod check --json` `"ok":true`).
+- `python3 tools/horizon.py check --shared-launcher`, `python3 tools/horizon.py test --shared-launcher`, and `python3 tools/test_stage.py` — passed (`native-a397cae-3f36b6def8a6`, `pure_sdk: true`, `injections: 0`, `source_payloads_match: true`, `original_checkout_unchanged: true`).
+- Live client verification via `horizon-ctl` on NVIDIA GeForce RTX 2050 (Vulkan):
+  - Equipped `minecraft:diamond_sword` in mainhand, enabled `isometric_view=true`, opened World Map (`M`), and zoomed in to `8.0x ISO` in isolated `IsoTest` world (`1280×720`, GUI scale 2).
+  - Visually inspected screenshot: real 3D aerial isometric camera renders cleanly with zero crosshair, zero hotbar, zero chat/toasts, zero held diamond sword/hand, and overlays intact (player arrow, mob diamonds with elevation arrows, top tabs, and `ISO` footer badge).
+- macOS and Windows runs remain unverified in this isolated Linux environment.
+
+Archive `target/minimap_worldmap_waypoints_reworked-0.9.2.hmod`, 434,729 bytes.
+SHA-256 `3532bc541b2ada153c4cf9120f89055ac3235d9d83ef44bbe475e58184ac3139`.
+
 ## 0.9.1 — Smooth minimap enlargement hotkey (Z) and new round minimap icon
 
 Linux, signed Horizon Nightly `nightly-2026-12-28-a397cae`

@@ -111,7 +111,7 @@ pub mod profiling {
 const SIZES: [u16; 7] = [64, 96, 128, 160, 192, 224, 256];
 
 /// Stable SDK keys and the historical preference field each key controls.
-pub const SDK_SETTING_ROWS: [(&str, usize); 31] = [
+pub const SDK_SETTING_ROWS: [(&str, usize); 32] = [
     ("enabled", 0),
     ("corner", 1),
     ("size", 2),
@@ -143,6 +143,7 @@ pub const SDK_SETTING_ROWS: [(&str, usize); 31] = [
     ("performance_panel", 24),
     ("render_borders", 25),
     ("far_terrain", 31),
+    ("isometric_view", 34),
 ];
 /// Persist only changes made by the map. A reset also writes values equal
 /// to the startup defaults so the SDK cannot resurrect legacy preferences.
@@ -1435,6 +1436,8 @@ pub mod minimap {
         /// Fill the map past the explored chunks with Horizon's far terrain.
         /// Off, the map shows only chunks that were really seen or saved.
         pub far_terrain: bool,
+        /// Switch the world map to a 2.5D isometric projection when zoomed in close.
+        pub isometric_view: bool,
     }
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1497,6 +1500,7 @@ pub mod minimap {
                 performance_panel: false,
                 render_borders: false,
                 far_terrain: true,
+                isometric_view: false,
             }
         }
     }
@@ -1564,6 +1568,9 @@ pub mod minimap {
                         value.render_borders = raw.parse().unwrap_or(value.render_borders)
                     }
                     "far_terrain" => value.far_terrain = raw.parse().unwrap_or(value.far_terrain),
+                    "isometric_view" => {
+                        value.isometric_view = raw.parse().unwrap_or(value.isometric_view)
+                    }
                     "cache_ram_mib" => {
                         if let Ok(n) = raw.parse::<u16>()
                             && (16..=512).contains(&n)
@@ -1664,7 +1671,7 @@ pub mod minimap {
 
         pub fn encode(self) -> String {
             format!(
-                "# Minimap Reworked settings\nenabled={}\ncorner={}\nsize={}\nshape={}\nzoom={}\nrotate={}\nmini_dimension={}\nworld_dimension={}\noverworld_coordinates={}\nnether_coordinates={}\ndeath_waypoints={}\ndeath_waypoint_auto_remove={}\nworld_waypoints={}\nworld_waypoint_style={}\ndirections={}\ndirection_style={}\nlabels_on_hover={}\ncache_ram_mib={}\nwaypoint_letters={}\nplayer_marker={}\nplayer_arrow={}\nplayer_spear={}\nperformance_panel={}\nrender_borders={}\nshow_entities={}\nentity_labels={}\nentity_hostile_color={}\nentity_neutral_color={}\nentity_passive_color={}\nshow_players={}\nfriend_display={}\nfar_terrain={}\n",
+                "# Minimap Reworked settings\nenabled={}\ncorner={}\nsize={}\nshape={}\nzoom={}\nrotate={}\nmini_dimension={}\nworld_dimension={}\noverworld_coordinates={}\nnether_coordinates={}\ndeath_waypoints={}\ndeath_waypoint_auto_remove={}\nworld_waypoints={}\nworld_waypoint_style={}\ndirections={}\ndirection_style={}\nlabels_on_hover={}\ncache_ram_mib={}\nwaypoint_letters={}\nplayer_marker={}\nplayer_arrow={}\nplayer_spear={}\nperformance_panel={}\nrender_borders={}\nshow_entities={}\nentity_labels={}\nentity_hostile_color={}\nentity_neutral_color={}\nentity_passive_color={}\nshow_players={}\nfriend_display={}\nfar_terrain={}\nisometric_view={}\n",
                 self.enabled,
                 self.corner.name(),
                 self.size_px,
@@ -1697,13 +1704,14 @@ pub mod minimap {
                 self.show_players,
                 self.friend_display.name(),
                 self.far_terrain,
+                self.isometric_view,
             )
         }
 
         /// Ordered choices for the SDK settings page, relative to this mod's
         /// historical defaults. Actions and the RAM slider have no choices.
         pub fn options(button: usize) -> Vec<Self> {
-            if matches!(button, 6 | 18 | 19) || button > 33 {
+            if matches!(button, 6 | 18 | 19) || button > 34 {
                 return Vec::new();
             }
             let initial = Self::default();
@@ -1807,6 +1815,16 @@ pub mod minimap {
                     );
                 }
                 33 => return Some(self.friend_display.label().into()),
+                34 => {
+                    return Some(
+                        if self.isometric_view {
+                            tr("On", "Вкл", "Activé", "Activado", "Ein")
+                        } else {
+                            tr("Off", "Выкл", "Désactivé", "Desactivado", "Aus")
+                        }
+                        .into(),
+                    );
+                }
                 _ => {}
             }
             self.labels().get(button).map(|label| {
@@ -1834,7 +1852,7 @@ pub mod minimap {
                 5 => self.rotate_with_player = !self.rotate_with_player,
                 6 => {
                     *self = Self::default();
-                    return 0x7ffbf_u64 | (0x3fff_u64 << 20);
+                    return 0x7ffbf_u64 | (0x7fff_u64 << 20);
                 }
                 7 => {
                     self.mini_dimension = super::cycle(self.mini_dimension, &super::Dimension::ALL)
@@ -1883,6 +1901,7 @@ pub mod minimap {
                 31 => self.far_terrain = !self.far_terrain,
                 32 => self.show_players = !self.show_players,
                 33 => self.friend_display = super::cycle(self.friend_display, &FriendDisplay::ALL),
+                34 => self.isometric_view = !self.isometric_view,
                 _ => return 0,
             }
             1u64 << button
@@ -1890,6 +1909,9 @@ pub mod minimap {
 
         // Only locally edited fields override settings loaded asynchronously.
         pub(super) fn overlay(&mut self, edited: Self, mask: u64) {
+            if mask & (1u64 << 34) != 0 {
+                self.isometric_view = edited.isometric_view;
+            }
             if mask & (1u64 << 33) != 0 {
                 self.friend_display = edited.friend_display;
             }
@@ -6199,6 +6221,15 @@ pub mod maps {
         pub biome: Option<Arc<str>>,
     }
     impl Coverage {
+        pub fn detailed_tile(
+            &self,
+            dimension: Dimension,
+            layer: Layer,
+            chunk: [i32; 2],
+        ) -> Option<&Arc<Tile>> {
+            self.detailed_data
+                .get(&(dimension, layer, chunk[0], chunk[1]))
+        }
         pub fn detailed_height(
             &self,
             dimension: Dimension,

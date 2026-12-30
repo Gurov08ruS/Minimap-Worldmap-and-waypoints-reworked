@@ -123,6 +123,14 @@ fn main() {
                     "Freunde auf der Karte",
                 )
                 .to_owned(),
+                34 => rt::tr(
+                    "Isometric view",
+                    "Изометрический вид",
+                    "Vue isométrique",
+                    "Vista isométrica",
+                    "Isometrische Ansicht",
+                )
+                .to_owned(),
                 _ => base.labels()[button].split_once(':').map_or_else(
                     || base.labels()[button].clone(),
                     |(name, _)| name.to_owned(),

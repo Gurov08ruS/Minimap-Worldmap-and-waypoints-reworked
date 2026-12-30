@@ -419,9 +419,58 @@ impl Hooks for Mod {
         // This layer ends immediately before the built-in minimap and corner HUD.
         if event.layer == "minecraft:boss_overlay"
             && host.on(runtime::MOD_ID)
+            && host.mod_screen() != Some(runtime::MOD_ID)
             && let Some(controller) = controller()
         {
             world_markers::draw(host, event.draw, controller.settings());
+        }
+    }
+
+    fn camera_pose(&self, host: &dyn ClientHost, event: &mut CameraPoseEvent<'_>) {
+        if host.on(runtime::MOD_ID)
+            && let Some((pos, yaw, pitch)) = frontend::iso_camera_pose()
+        {
+            *event.position = pos;
+            event.yaw = yaw;
+            event.pitch = pitch;
+        }
+    }
+
+    fn camera_detached(
+        &self,
+        host: &dyn ClientHost,
+        _event: &mut CameraDetachedEvent,
+    ) -> Option<bool> {
+        (host.on(runtime::MOD_ID) && frontend::iso_camera_active()).then_some(true)
+    }
+
+    fn camera_submersion(&self, host: &dyn ClientHost, event: &mut CameraSubmersionEvent<'_>) {
+        if host.on(runtime::MOD_ID) && frontend::iso_camera_active() {
+            *event.fog_type = mod_api::client::fog::FogType::Atmospheric;
+        }
+    }
+
+    fn zoom(&self, host: &dyn ClientHost, _event: &mut ZoomEvent) -> Option<mod_api::Zoom> {
+        (host.on(runtime::MOD_ID) && frontend::iso_camera_active()).then_some(mod_api::Zoom {
+            factor: 2.0,
+            smooth: false,
+            turn: 1.0,
+        })
+    }
+
+    fn render_gui_pre(&self, host: &dyn ClientHost, _event: &mut RenderGuiPreEvent) -> Flow {
+        if host.on(runtime::MOD_ID) && frontend::iso_camera_active() {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
+    }
+
+    fn render_hand(&self, host: &dyn ClientHost, _event: &mut RenderHandEvent<'_, '_>) -> Flow {
+        if host.on(runtime::MOD_ID) && frontend::iso_camera_active() {
+            Flow::Cancel
+        } else {
+            Flow::Continue
         }
     }
 
@@ -509,7 +558,7 @@ impl Hooks for Mod {
     fn menu_background(&self, host: &dyn ClientHost, event: &mut MenuBackgroundEvent<'_>) {
         if host.on(runtime::MOD_ID)
             && host.mod_screen() == Some(runtime::MOD_ID)
-            && runtime::waypoint_background_transparent()
+            && (runtime::waypoint_background_transparent() || frontend::iso_camera_active())
         {
             *event.radius = None;
         }
