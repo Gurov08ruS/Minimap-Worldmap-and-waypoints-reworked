@@ -21,6 +21,8 @@ pub const WORLD_MAP_KEY: &str = "world_map";
 pub const WORLD_MAP_DEFAULT: &str = "key.keyboard.m";
 pub const WAYPOINTS_KEY: &str = "waypoints";
 pub const WAYPOINTS_DEFAULT: &str = "key.keyboard.n";
+pub const ENLARGE_MINIMAP_KEY: &str = "enlarge_minimap";
+pub const ENLARGE_MINIMAP_DEFAULT: &str = "key.keyboard.z";
 pub const SETTINGS_FILE: &str = "settings.ini";
 
 /// Opt-in bounded CPU timing. The terrain worker emits summaries, never the

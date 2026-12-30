@@ -658,10 +658,36 @@ pub fn compose_minimap(
     round: bool,
     pixel_size: usize,
 ) -> Vec<u8> {
+    compose_minimap_clipped(
+        atlas,
+        center,
+        blocks_per_pixel,
+        yaw_degrees,
+        rotate,
+        round,
+        pixel_size,
+        1.0,
+    )
+}
+
+/// Like [`compose_minimap`], but scales the circular clip radius by `clip_fraction` (`0.05..=1.0`)
+/// so a fixed-size round texture can be center-cropped smoothly during minimap enlargement without
+/// dynamic texture reallocations or corner bleed.
+#[allow(clippy::too_many_arguments)]
+pub fn compose_minimap_clipped(
+    atlas: &TerrainAtlas,
+    center: [f64; 2],
+    blocks_per_pixel: f64,
+    yaw_degrees: f32,
+    rotate: bool,
+    round: bool,
+    pixel_size: usize,
+    clip_fraction: f64,
+) -> Vec<u8> {
     let size = pixel_size.clamp(16, 256);
     let mut out = vec![0u8; size * size * 4];
     let half = size as f64 * 0.5;
-    let radius = half - 0.5;
+    let radius = (half * clip_fraction.clamp(0.05, 1.0) - 0.5).max(1.0);
     // Screen up is the player's forward, (-sin yaw, cos yaw) in (x, z): the
     // rotation `(dx, dy) -> (dx cos - dy sin, dx sin + dy cos)` takes up to
     // (sin a, -cos a), so a = yaw + 180°. The negated angle mirrored east and
@@ -836,6 +862,10 @@ mod tests {
         // Center pixel at (16, 16) must preserve exact material color without gamma washout.
         let center_off = (16 * 32 + 16) * 4;
         assert_eq!(&out[center_off..center_off + 4], &[0x70, 0xb8, 0x48, 255]);
+        // Clipped round compose shrinks the circular mask to the centered sub-region.
+        let clipped = compose_minimap_clipped(&atlas, [8.0, 8.0], 0.5, 0.0, false, true, 32, 0.5);
+        assert_eq!(clipped[(16 * 32 + 16) * 4 + 3], 255);
+        assert_eq!(clipped[(16 * 32 + 4) * 4 + 3], 0);
     }
 
     fn coarse_atlas(draws: &[(LodKey, usize, [u8; 4], Vec<[i64; 4]>)]) -> TerrainAtlas {

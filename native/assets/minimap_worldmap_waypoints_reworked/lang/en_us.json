@@ -143,5 +143,6 @@
   "mwwr.setting.reset": "Preferences",
   "mwwr.action.reset": "Reset…",
   "mwwr.key.world_map": "Open world map",
-  "mwwr.key.waypoints": "Waypoints"
+  "mwwr.key.waypoints": "Waypoints",
+  "mwwr.key.enlarge_minimap": "Enlarge minimap"
 }

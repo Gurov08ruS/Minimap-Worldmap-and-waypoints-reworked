@@ -183,6 +183,51 @@ impl HoverTooltip {
     }
 }
 
+/// Frame-rate-independent smooth enlargement animation for holding the
+/// `Enlarge minimap` hotkey (default `Z`).
+struct MinimapEnlarge {
+    progress: f32,
+    last_frame: Instant,
+}
+
+impl Default for MinimapEnlarge {
+    fn default() -> Self {
+        Self {
+            progress: 0.0,
+            last_frame: Instant::now(),
+        }
+    }
+}
+
+impl MinimapEnlarge {
+    const RATE: f32 = 14.0;
+    const SNAP: f32 = 0.002;
+
+    fn advance(&mut self, active: bool, dt: f32) -> f32 {
+        let dt = dt.clamp(0.0, 0.1);
+        let target = if active { 1.0 } else { 0.0 };
+        let factor = 1.0 - (-Self::RATE * dt).exp();
+        self.progress += (target - self.progress) * factor;
+        if (target - self.progress).abs() < Self::SNAP {
+            self.progress = target;
+        }
+        self.progress = self.progress.clamp(0.0, 1.0);
+        self.progress
+    }
+
+    fn tick(&mut self, active: bool) -> f32 {
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32();
+        self.last_frame = now;
+        self.advance(active, dt)
+    }
+
+    fn reset(&mut self) {
+        self.progress = 0.0;
+        self.last_frame = Instant::now();
+    }
+}
+
 struct CachePreview {
     file: String,
     world: String,
@@ -308,7 +353,9 @@ struct State {
     share: Option<ShareDialog>,
     sampler: Sampler,
     last_minimap_render: Instant,
-    last_minimap_key: (u32, i32, i32, i32, i32, bool, bool),
+    last_minimap_key: (u32, i32, i32, i32, i32, bool, bool, i32),
+    minimap_tex_span: f64,
+    minimap_enlarge: MinimapEnlarge,
     last_atlas_ptr: usize,
     last_cursor: [f32; 2],
     last_gui_size: [f32; 2],
@@ -361,7 +408,9 @@ impl Default for State {
             share: None,
             sampler: Sampler::new(),
             last_minimap_render: Instant::now() - Duration::from_secs(1),
-            last_minimap_key: (0, 0, 0, 0, 0, false, false),
+            last_minimap_key: (0, 0, 0, 0, 0, false, false, 0),
+            minimap_tex_span: 0.0,
+            minimap_enlarge: MinimapEnlarge::default(),
             last_atlas_ptr: 0,
             last_cursor: [0.0; 2],
             last_gui_size: [854.0, 480.0],
@@ -416,6 +465,8 @@ pub fn on_disconnect() {
     st.waypoint_labels.clear();
     st.entities.clear();
     st.players.clear();
+    st.minimap_enlarge.reset();
+    st.minimap_tex_span = 0.0;
     st.friend_input_focused = false;
     st.caches.preview = None;
     st.caches.title_open = false;
@@ -546,7 +597,9 @@ pub fn update(host: &mut dyn ClientHost, controller: &'static runtime::Controlle
             st.world = world.clone();
             st.session = st.session.wrapping_add(1).max(1);
             st.last_atlas_ptr = 0;
-            st.last_minimap_key = (0, 0, 0, 0, 0, false, false);
+            st.last_minimap_key = (0, 0, 0, 0, 0, false, false, 0);
+            st.minimap_tex_span = 0.0;
+            st.minimap_enlarge.reset();
             st.sampler.reset();
             st.entities.clear();
             st.players.clear();
@@ -642,6 +695,25 @@ pub fn update(host: &mut dyn ClientHost, controller: &'static runtime::Controlle
         st.last_frame = now;
         st.camera.advance(dt);
 
+        let enlarge_active = host.playing()
+            && !st.world_map_open
+            && host.mod_screen().is_none()
+            && !runtime::text_input_active()
+            && settings.enabled
+            && host.is_down(runtime::MOD_ID, runtime::ENLARGE_MINIMAP_KEY);
+        let enlarge_progress = st.minimap_enlarge.tick(enlarge_active);
+        let mini_gui_scale = host.gui_scale().unwrap_or(1);
+        let mini_coord_h = minimap_coord_extra_h(settings, st.actual_dimension, st.player_pos);
+        let mini_base = minimap_geometry(settings, st.last_gui_size, mini_gui_scale, 0.0);
+        let mini_layout = enlarged_minimap_layout(
+            settings,
+            mini_base,
+            st.last_gui_size,
+            mini_gui_scale,
+            mini_coord_h,
+            enlarge_progress,
+        );
+
         let view_dim = effective_dimension(settings.world_dimension, st.actual_dimension);
         let layer = active_layer(view_dim, st.player_pos[1]);
         let (current_view, target_view) = if st.world_map_open && st.mode == Mode::Map {
@@ -660,16 +732,15 @@ pub fn update(host: &mut dyn ClientHost, controller: &'static runtime::Controlle
         } else if settings.enabled {
             let mini_dim = effective_dimension(settings.mini_dimension, st.actual_dimension);
             let mini_layer = active_layer(mini_dim, st.player_pos[1]);
-            let mini_bpp = f64::from(settings.blocks_per_pixel).clamp(0.1, 4.0);
-            let mini_size = f64::from(minimap_texels(&*host, settings, st.last_gui_size));
+            let mini_span = mini_layout.tex_span();
             let mini_view = View {
                 session: st.session,
                 dimension: mini_dim,
                 layer: mini_layer,
                 center: [st.player_pos[0], st.player_pos[2]],
-                span: [mini_size * mini_bpp, mini_size * mini_bpp],
-                width: mini_size as usize,
-                height: mini_size as usize,
+                span: [mini_span, mini_span],
+                width: mini_layout.tex_side as usize,
+                height: mini_layout.tex_side as usize,
                 angle: 0.0,
                 round: settings.round,
                 large: false,
@@ -710,8 +781,18 @@ pub fn update(host: &mut dyn ClientHost, controller: &'static runtime::Controlle
                 textures::queue_atlas(atlas.clone());
             }
             if settings.enabled && !st.world_map_open {
-                let tex_size = minimap_texels(&*host, settings, st.last_gui_size);
-                let bpp = f64::from(settings.blocks_per_pixel).clamp(0.1, 4.0);
+                let tex_size = mini_layout.tex_side;
+                let bpp = mini_layout.tex_bpp;
+                let clip_fraction = if settings.round {
+                    mini_layout.visible_fraction()
+                } else {
+                    1.0
+                };
+                let clip_q = if settings.round {
+                    (clip_fraction * 256.0).round() as i32
+                } else {
+                    256
+                };
                 let key = (
                     tex_size,
                     (bpp * 100.0).round() as i32,
@@ -720,6 +801,7 @@ pub fn update(host: &mut dyn ClientHost, controller: &'static runtime::Controlle
                     (st.player_yaw / 2.0).floor() as i32,
                     settings.rotate_with_player,
                     settings.round,
+                    clip_q,
                 );
                 if atlas_changed
                     || key != st.last_minimap_key
@@ -727,7 +809,8 @@ pub fn update(host: &mut dyn ClientHost, controller: &'static runtime::Controlle
                 {
                     st.last_minimap_key = key;
                     st.last_minimap_render = Instant::now();
-                    let rgba = textures::compose_minimap(
+                    st.minimap_tex_span = mini_layout.tex_span();
+                    let rgba = textures::compose_minimap_clipped(
                         atlas,
                         [st.player_pos[0], st.player_pos[2]],
                         bpp,
@@ -735,6 +818,7 @@ pub fn update(host: &mut dyn ClientHost, controller: &'static runtime::Controlle
                         settings.rotate_with_player,
                         settings.round,
                         tex_size as usize,
+                        clip_fraction,
                     );
                     textures::queue_minimap(tex_size, tex_size, rgba);
                 }
@@ -1015,9 +1099,124 @@ pub(crate) fn minimap_geometry(
     }
 }
 
-/// The side of the composed minimap texture, in texels (minimap pixels).
-fn minimap_texels(host: &dyn ClientHost, settings: Settings, gui: [f32; 2]) -> u32 {
-    minimap_geometry(settings, gui, host.gui_scale().unwrap_or(1), 0.0).texels
+/// Full minimap layout including smooth `Enlarge minimap` (`Z`) expansion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MinimapLayout {
+    /// Current rendered frame geometry (smoothly expanded when enlarging).
+    pub geometry: MinimapGeometry,
+    /// Fully enlarged inner side in GUI pixels.
+    pub enlarged_side: f32,
+    /// Effective minimap texels across `geometry.inner[2]` at the base GUI-px/texel ratio,
+    /// keeping compass letters, player marker, and entity markers constant in screen size.
+    pub display_texels: u32,
+    /// Constant world blocks per GUI pixel (preserved across the smooth enlargement).
+    pub world_bpp_per_gui_px: f64,
+    /// Dynamic texture side (`<= 256`) and blocks-per-texel used for composing the minimap.
+    pub tex_side: u32,
+    pub tex_bpp: f64,
+}
+
+impl MinimapLayout {
+    /// World blocks covered across the composed dynamic texture.
+    pub(crate) fn tex_span(&self) -> f64 {
+        f64::from(self.tex_side) * self.tex_bpp
+    }
+
+    /// World blocks currently visible across `geometry.inner[2]`.
+    pub(crate) fn current_world_span(&self) -> f64 {
+        self.world_bpp_per_gui_px * f64::from(self.geometry.inner[2]).max(1.0)
+    }
+
+    /// Centered fraction of the composed texture visible inside `geometry.inner`.
+    pub(crate) fn visible_fraction(&self) -> f64 {
+        (self.current_world_span() / self.tex_span().max(1e-6)).clamp(0.05, 1.0)
+    }
+}
+
+fn minimap_coord_extra_h(settings: Settings, actual_dimension: Dimension, pos: [f64; 3]) -> f32 {
+    let count = runtime::coordinate_lines(settings, actual_dimension, pos).len();
+    if count == 0 {
+        0.0
+    } else {
+        3.0 + count as f32 * 10.0
+    }
+}
+
+/// Compute the smoothly enlarged minimap layout anchored to `settings.corner`
+/// around `anchored_base` at progress `enlarge` (`0.0..=1.0`).
+///
+/// The map keeps constant blocks-per-GUI-pixel while expanding up to 2× its
+/// base side (clamped inside the viewport with room for coordinate lines) and
+/// holds a single constant dynamic texture size (`<= 256`) throughout the
+/// animation so there is zero texture-resize churn or shimmer.
+pub(crate) fn enlarged_minimap_layout(
+    settings: Settings,
+    anchored_base: MinimapGeometry,
+    gui: [f32; 2],
+    gui_scale: u32,
+    coord_extra_h: f32,
+    enlarge: f32,
+) -> MinimapLayout {
+    let [sw, sh] = gui;
+    let scale_f = gui_scale.clamp(1, 8) as f32;
+    let base_side = anchored_base.inner[2].max(1.0);
+    let base_texels = anchored_base.texels.max(1);
+    let base_bpp = f64::from(settings.blocks_per_pixel).clamp(0.1, 4.0);
+    let world_bpp_per_gui_px = base_bpp * f64::from(base_texels) / f64::from(base_side);
+    let max_outer_w = (sw - 12.0).max(base_side + 4.0);
+    let max_outer_h = (sh - 12.0 - coord_extra_h).max(base_side + 4.0);
+    let max_side = (max_outer_w.min(max_outer_h) - 4.0).max(base_side);
+    let enlarged_side_raw = (base_side * 2.0).min(max_side * 0.88).max(base_side);
+    let enlarged_side = ((enlarged_side_raw * scale_f).round() / scale_f).max(base_side);
+
+    let progress = enlarge.clamp(0.0, 1.0);
+    if progress <= 0.001 || (enlarged_side - base_side).abs() < 0.5 {
+        return MinimapLayout {
+            geometry: anchored_base,
+            enlarged_side: base_side,
+            display_texels: base_texels,
+            world_bpp_per_gui_px,
+            tex_side: base_texels,
+            tex_bpp: base_bpp,
+        };
+    }
+
+    let current_side_raw = base_side + (enlarged_side - base_side) * progress;
+    let current_side =
+        ((current_side_raw * scale_f).round() / scale_f).clamp(base_side, enlarged_side);
+    let current_outer = current_side + 4.0;
+    let [bx, by, bw, bh] = anchored_base.outer;
+    let ox = match settings.corner {
+        Corner::TopLeft | Corner::BottomLeft => bx.min((sw - current_outer - 6.0).max(6.0)),
+        Corner::TopRight | Corner::BottomRight => (bx + bw - current_outer).max(6.0),
+    };
+    let max_y = (sh - current_outer - coord_extra_h - 4.0).max(4.0);
+    let oy = match settings.corner {
+        Corner::TopLeft | Corner::TopRight => by.min(max_y),
+        Corner::BottomLeft | Corner::BottomRight => (by + bh - current_outer).clamp(4.0, max_y),
+    };
+    let ix = ((ox + 2.0) * scale_f).round() / scale_f;
+    let iy = ((oy + 2.0) * scale_f).round() / scale_f;
+    let geometry = MinimapGeometry {
+        outer: [ix - 2.0, iy - 2.0, current_outer, current_outer],
+        inner: [ix, iy, current_side, current_side],
+        texels: base_texels,
+    };
+    let display_texels = ((f64::from(base_texels) * f64::from(current_side) / f64::from(base_side))
+        .round()
+        .max(1.0)) as u32;
+    let tex_side = ((f64::from(base_texels) * f64::from(enlarged_side) / f64::from(base_side))
+        .round()
+        .clamp(f64::from(base_texels), 256.0)) as u32;
+    let tex_bpp = (world_bpp_per_gui_px * f64::from(enlarged_side)) / f64::from(tex_side.max(1));
+    MinimapLayout {
+        geometry,
+        enlarged_side,
+        display_texels,
+        world_bpp_per_gui_px,
+        tex_side,
+        tex_bpp,
+    }
 }
 
 /// Map this mod's corner preference onto Horizon's HUD corner reservation enum.
@@ -1086,7 +1285,20 @@ pub fn draw_minimap(
     if settings.corner == Corner::TopRight {
         placed_y = placed_y.max(effects_bottom);
     }
-    let geometry = minimap_geometry_at(base_geometry, (placed_x, placed_y), gui_scale);
+    let anchored_base = minimap_geometry_at(base_geometry, (placed_x, placed_y), gui_scale);
+    let (enlarge_progress, tex_span) = {
+        let st = state();
+        (st.minimap_enlarge.progress, st.minimap_tex_span)
+    };
+    let layout = enlarged_minimap_layout(
+        settings,
+        anchored_base,
+        [sw, sh],
+        gui_scale,
+        coord_extra_h,
+        enlarge_progress,
+    );
+    let geometry = layout.geometry;
     let rect = geometry.outer;
     let [x, y, size, _] = rect;
     {
@@ -1100,19 +1312,26 @@ pub fn draw_minimap(
         draw.fill(inner, 0xff181b20);
     }
     if let Some(handle) = textures::minimap_handle() {
-        handle.draw(
-            draw,
-            [0.0, 0.0, handle.width as f32, handle.height as f32],
-            inner,
-        );
+        let frac = if tex_span > 1e-6 {
+            (layout.current_world_span() / tex_span).clamp(0.05, 1.0) as f32
+        } else {
+            1.0
+        };
+        let src_w = handle.width as f32 * frac;
+        let src_h = handle.height as f32 * frac;
+        let src = [
+            (handle.width as f32 - src_w) * 0.5,
+            (handle.height as f32 - src_h) * 0.5,
+            src_w,
+            src_h,
+        ];
+        handle.draw(draw, src, inner);
     }
 
     let st = state();
     let center = [inner[0] + inner[2] * 0.5, inner[1] + inner[3] * 0.5];
-    // Blocks a GUI pixel: the square shows `texels * blocks_per_pixel` blocks
-    // across its side.
-    let bpp = f64::from(settings.blocks_per_pixel).clamp(0.1, 4.0) * f64::from(geometry.texels)
-        / f64::from(inner[2]).max(1.0);
+    // Blocks a GUI pixel: constant across smooth enlargement so terrain and markers stay locked.
+    let bpp = layout.world_bpp_per_gui_px;
     // The same rotation as `textures::compose_minimap`, so waypoints, render
     // borders and the direction labels turn with the composed terrain.
     let angle = if settings.rotate_with_player {
@@ -1140,7 +1359,7 @@ pub fn draw_minimap(
     }
 
     // Draw living entities inside the minimap.
-    let minimap_px = (inner[2] / geometry.texels.max(1) as f32).clamp(0.35, 0.85);
+    let minimap_px = (inner[2] / layout.display_texels.max(1) as f32).clamp(0.35, 0.85);
     let zoom_shrink = (1.0 / settings.blocks_per_pixel.max(1.0).sqrt()).clamp(0.65, 1.0);
     let entity_unit = minimap_px * zoom_shrink;
     if settings.show_entities && mini_dim == st.actual_dimension {
@@ -1223,7 +1442,7 @@ pub fn draw_minimap(
     draw_minimap_directions(
         draw,
         inner,
-        geometry.texels,
+        layout.display_texels,
         [sin, cos],
         host.gui_scale().unwrap_or(1),
         &settings,
@@ -1238,7 +1457,7 @@ pub fn draw_minimap(
     };
     // Player marker stays fixed in minimap pixels (never grows on zoom-out)
     // and clearly larger than the compact entity diamonds.
-    let marker = minimap_marker_length(inner[2], geometry.texels);
+    let marker = minimap_marker_length(inner[2], layout.display_texels);
     if !appearance::player_marker(
         draw,
         &settings,
@@ -7130,6 +7349,81 @@ mod tests {
             assert_eq!(row.swatches.len(), 8);
             for pair in row.swatches.windows(2) {
                 assert!(pair[0][0] + pair[0][2] < pair[1][0]);
+            }
+        }
+    }
+
+    #[test]
+    fn minimap_enlarge_animation_is_smooth_and_refresh_rate_independent() {
+        let mut hz60 = MinimapEnlarge::default();
+        for _ in 0..6 {
+            hz60.advance(true, 1.0 / 60.0);
+        }
+        let mut hz240 = MinimapEnlarge::default();
+        for _ in 0..24 {
+            hz240.advance(true, 1.0 / 240.0);
+        }
+        assert!(
+            (hz60.progress - hz240.progress).abs() < 0.002,
+            "60Hz ({}) vs 240Hz ({}) diverged",
+            hz60.progress,
+            hz240.progress
+        );
+        assert!(hz60.progress > 0.70 && hz60.progress < 0.85);
+        for _ in 0..60 {
+            hz60.advance(true, 1.0 / 60.0);
+        }
+        assert_eq!(hz60.progress, 1.0, "must snap cleanly to 1.0");
+        for _ in 0..60 {
+            hz60.advance(false, 1.0 / 60.0);
+        }
+        assert_eq!(hz60.progress, 0.0, "must snap cleanly back to 0.0");
+    }
+
+    #[test]
+    fn enlarged_minimap_layout_expands_from_anchor_with_constant_scale_and_tex_budget() {
+        let gui = [640.0, 360.0];
+        for corner in [
+            Corner::TopLeft,
+            Corner::TopRight,
+            Corner::BottomLeft,
+            Corner::BottomRight,
+        ] {
+            let settings = Settings {
+                corner,
+                size_px: 128,
+                blocks_per_pixel: 1.0,
+                ..Settings::default()
+            };
+            let base = minimap_geometry(settings, gui, 2, 0.0);
+            let idle = enlarged_minimap_layout(settings, base, gui, 2, 23.0, 0.0);
+            let mid = enlarged_minimap_layout(settings, base, gui, 2, 23.0, 0.5);
+            let full = enlarged_minimap_layout(settings, base, gui, 2, 23.0, 1.0);
+
+            assert_eq!(idle.geometry, base);
+            assert!(mid.geometry.inner[2] > idle.geometry.inner[2]);
+            assert!(full.geometry.inner[2] > mid.geometry.inner[2]);
+            assert!((full.geometry.inner[2] - base.inner[2] * 2.0).abs() <= 0.5);
+            // Constant dynamic texture side throughout animation (<= 256) and constant world scale.
+            assert_eq!(mid.tex_side, full.tex_side);
+            assert!(full.tex_side <= 256);
+            assert!((idle.world_bpp_per_gui_px - mid.world_bpp_per_gui_px).abs() < 1e-6);
+            assert!((idle.world_bpp_per_gui_px - full.world_bpp_per_gui_px).abs() < 1e-6);
+            assert!(mid.visible_fraction() > 0.70 && mid.visible_fraction() < 0.80);
+            assert!((full.visible_fraction() - 1.0).abs() < 1e-4);
+            // Anchored corner stays pinned and coordinate footer stays inside viewport.
+            assert!(full.geometry.outer[0] >= 5.5);
+            assert!(full.geometry.outer[1] >= 3.5);
+            assert!(full.geometry.outer[1] + full.geometry.outer[3] + 23.0 <= gui[1] - 3.5);
+            match corner {
+                Corner::TopRight | Corner::BottomRight => {
+                    let base_right = base.outer[0] + base.outer[2];
+                    let full_right = full.geometry.outer[0] + full.geometry.outer[2];
+                    assert!((base_right - full_right).abs() <= 0.6);
+                }
+                Corner::TopLeft | Corner::BottomLeft => {
+                    assert!((base.outer[0] - full.geometry.outer[0]).abs() <= 0.6);
+                }
             }
         }
     }

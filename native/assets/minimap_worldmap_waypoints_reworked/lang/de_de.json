@@ -143,5 +143,6 @@
   "mwwr.setting.reset": "Einstellungen",
   "mwwr.action.reset": "Zurücksetzen…",
   "mwwr.key.world_map": "Weltkarte öffnen",
-  "mwwr.key.waypoints": "Wegpunkte"
+  "mwwr.key.waypoints": "Wegpunkte",
+  "mwwr.key.enlarge_minimap": "Minikarte vergrößern"
 }

@@ -1377,6 +1377,13 @@
       ]
     },
     {
+      "id": "method:prelude::ClientInputClientHost::is_down",
+      "hash": "d17b6e3603787aead31d433958dedcd0",
+      "reached_from": [
+        "trait:ClientHost"
+      ]
+    },
+    {
       "id": "method:prelude::ClientInputClientHost::mod_key",
       "hash": "bbe09a5398b19359d34e962d27e77772",
       "reached_from": [

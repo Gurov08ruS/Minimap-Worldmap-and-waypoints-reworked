@@ -143,5 +143,6 @@
   "mwwr.setting.reset": "Настройки",
   "mwwr.action.reset": "Сбросить…",
   "mwwr.key.world_map": "Открыть большую карту",
-  "mwwr.key.waypoints": "Вейпоинты"
+  "mwwr.key.waypoints": "Вейпоинты",
+  "mwwr.key.enlarge_minimap": "Увеличить миникарту"
 }

@@ -156,6 +156,10 @@ impl Hooks for Mod {
         for (id, default) in [
             (runtime::WORLD_MAP_KEY, runtime::WORLD_MAP_DEFAULT),
             (runtime::WAYPOINTS_KEY, runtime::WAYPOINTS_DEFAULT),
+            (
+                runtime::ENLARGE_MINIMAP_KEY,
+                runtime::ENLARGE_MINIMAP_DEFAULT,
+            ),
         ] {
             r.register_key_mapping(
                 KeyRegistration::new(id, default).label(&format!("mwwr.key.{id}")),

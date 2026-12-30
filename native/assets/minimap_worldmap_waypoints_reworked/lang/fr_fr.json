@@ -143,5 +143,6 @@
   "mwwr.setting.reset": "Préférences",
   "mwwr.action.reset": "Réinitialiser…",
   "mwwr.key.world_map": "Ouvrir la carte du monde",
-  "mwwr.key.waypoints": "Repères"
+  "mwwr.key.waypoints": "Repères",
+  "mwwr.key.enlarge_minimap": "Agrandir la minicarte"
 }

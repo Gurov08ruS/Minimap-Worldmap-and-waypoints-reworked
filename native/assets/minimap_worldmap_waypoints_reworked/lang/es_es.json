@@ -143,5 +143,6 @@
   "mwwr.setting.reset": "Preferencias",
   "mwwr.action.reset": "Restablecer…",
   "mwwr.key.world_map": "Abrir mapa del mundo",
-  "mwwr.key.waypoints": "Marcadores"
+  "mwwr.key.waypoints": "Marcadores",
+  "mwwr.key.enlarge_minimap": "Ampliar el minimapa"
 }

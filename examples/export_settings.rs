@@ -222,6 +222,16 @@ fn main() {
                     "Wegpunkte",
                 ),
             ),
+            (
+                "mwwr.key.enlarge_minimap",
+                rt::tr(
+                    "Enlarge minimap",
+                    "Увеличить миникарту",
+                    "Agrandir la minicarte",
+                    "Ampliar el minimapa",
+                    "Minikarte vergrößern",
+                ),
+            ),
         ] {
             line(language, key, value);
         }

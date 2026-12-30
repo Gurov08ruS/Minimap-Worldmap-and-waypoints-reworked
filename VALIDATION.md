@@ -1,5 +1,31 @@
 # Validation
 
+## 0.9.1 — Smooth minimap enlargement hotkey (Z) and new round minimap icon
+
+Linux, signed Horizon Nightly `nightly-2026-12-28-a397cae`
+(`a397caeaceaf33013856fcc42e439022effa5edb`, Minecraft `26.4.1`, mixins
+`4b21053b491513f3991272cca1898e39889de06c`), SDK Rust `1.99.1`. Pure official
+SDK (`api = "0.2"`, zero `[[native.module]]` entries, zero `[[native.mixin]]`
+injections), shipping `native/uses.json` (116,892 bytes, schema 1, 858 entries,
+`made_for = a397caeaceaf33013856fcc42e439022effa5edb`, includes
+`ClientHost::is_down`). `cargo-horizon-mod fits` verified `fbf1ec3 fits` against
+Dec 29 Nightly.
+
+Validation results:
+- `cargo fmt --all -- --check` and `rustfmt --edition 2024 --check --config skip_children=true native/*.rs` — passed.
+- `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` — passed.
+- `cargo test --workspace --locked --offline` — passed (166 runtime tests, 1 audit test, 3 manual benchmarks ignored).
+- SDK crate `cargo test --lib --offline` (Rust `1.99.1`, against `a397cae` signed SDK) — passed (199 tests, 0 failed, 3 ignored), including `minimap_enlarge_animation_is_smooth_and_refresh_rate_independent`, `enlarged_minimap_layout_expands_from_anchor_with_constant_scale_and_tex_budget`, and `compose_minimap_clipped` coverage.
+- `python3 tools/test_template.py` — passed (pure-SDK 0-mixin check, deterministic packaging, `uses.json` schema/pin check, 5 locales / 146 keys each, installer fixture, stitched RGBA PNG icons, and `cargo-horizon-mod check --json` `"ok":true`).
+- `python3 tools/horizon.py check --shared-launcher`, `python3 tools/horizon.py test --shared-launcher`, and `python3 tools/test_stage.py` — passed (`native-a397cae-dd420205ffa9`, `pure_sdk: true`, `injections: 0`, `source_payloads_match: true`, `original_checkout_unchanged: true`).
+- Live client verification via `horizon-ctl` on NVIDIA GeForce RTX 2050 (Vulkan):
+  - Verified holding `Z` smoothly enlarges the minimap (up to 2× side / 4× area) and smoothly restores on release in both square and round modes with constant world scale and crisp icons/cardinal letters.
+  - Captured the new `392×392` RGBA round minimap icon (`assets/icon.png`) in-game at a Desert / Eroded Badlands / Savanna village / river biome crossroads with player arrow, waypoints, death skull, mob radar diamonds, and cardinal letters.
+- macOS and Windows runs remain unverified in this isolated Linux environment.
+
+Archive `target/minimap_worldmap_waypoints_reworked-0.9.1.hmod`, 428,041 bytes.
+SHA-256 `4247c737ecc660d3737834feff8a576a2576505cae852d66c1ac5dcfb16b793a`.
+
 ## 0.9.0 — Other players & friends list, Hypixel barrier/warp fix, visual player-marker picker, brighter terrain colors, wide-area loading & big-world RAM/eviction overhaul
 
 Linux, signed Horizon Nightly `nightly-2026-12-28-a397cae`
