@@ -53,20 +53,33 @@ jobs:
       - name: Build the pinned package tool
         run: cargo build --locked --release --manifest-path target/ci/horizon/Cargo.toml -p cargo-horizon-mod --target-dir target/ci/tools
       - name: Prepare the pinned launcher and installed Nightly
+        id: nightly
         run: |
           mkdir -p target/ci/launcher target/ci/nightly-index
-          gh release download 'launcher@0.2.110' --repo horizon-rust/horizon --pattern horizon-launcher-linux-x86_64.AppImage --dir target/ci/launcher --clobber
-          chmod +x target/ci/launcher/horizon-launcher-linux-x86_64.AppImage
-          cd target/ci/launcher
-          ./horizon-launcher-linux-x86_64.AppImage --appimage-extract > extract.log
-          cd ../../..
-          nightly_tag=$(python3 -c 'import json; print(json.load(open("compatibility.json"))["nightly_version"].rsplit("-", 1)[0])')
+          nightly_version=$(python3 -c 'import json; print(json.load(open("compatibility.json"))["nightly_version"])')
+          nightly_tag=${nightly_version%-*}
+          if [ -d "$HORIZON_LAUNCHER_HOME/versions/$nightly_version" ]; then
+            echo "pinned_installed=true" >> "$GITHUB_OUTPUT"
+            echo "Using cached pinned Nightly $nightly_version"
+            exit 0
+          fi
           if gh release download nightly --repo horizon-rust/horizon --pattern sdk.json --dir target/ci/nightly-index --clobber; then
-            if python3 -c 'import json; assert json.load(open("target/ci/nightly-index/sdk.json"))["build"]["commit"] == json.load(open("compatibility.json"))["horizon_revision"]'; then
+            if python3 -c 'import json, sys; sys.exit(0 if json.load(open("target/ci/nightly-index/sdk.json"))["build"]["commit"] == json.load(open("compatibility.json"))["horizon_revision"] else 1)'; then
               nightly_tag=nightly
             fi
           fi
-          target/ci/launcher/squashfs-root/usr/bin/horizon-launcher install "$nightly_tag"
+          if gh release view "$nightly_tag" --repo horizon-rust/horizon >/dev/null 2>&1; then
+            gh release download 'launcher@0.2.110' --repo horizon-rust/horizon --pattern horizon-launcher-linux-x86_64.AppImage --dir target/ci/launcher --clobber
+            chmod +x target/ci/launcher/horizon-launcher-linux-x86_64.AppImage
+            cd target/ci/launcher
+            ./horizon-launcher-linux-x86_64.AppImage --appimage-extract > extract.log
+            cd ../../..
+            target/ci/launcher/squashfs-root/usr/bin/horizon-launcher install "$nightly_tag"
+            echo "pinned_installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Pinned Horizon release $nightly_tag is no longer published; skipping pinned launcher build and verifying portability against current Nightly via cargo-horizon-mod fits."
+            echo "pinned_installed=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Check runtime and package
         run: |
           cargo fetch --locked
@@ -74,7 +87,12 @@ jobs:
           cargo clippy --workspace --all-targets --locked --offline -- -D warnings
           cargo test --workspace --locked --offline
           python3 tools/test_template.py
+      - name: Verify portability against current Nightly
+        if: steps.nightly.outputs.pinned_installed != 'true'
+        run: |
+          target/ci/tools/release/cargo-horizon-mod fits target/minimap_worldmap_waypoints_reworked-*.hmod
       - name: Compile the installable hmod and audit its AST changes
+        if: steps.nightly.outputs.pinned_installed == 'true'
         run: |
           python3 tools/horizon.py check --horizon target/ci/horizon
           python3 tools/test_stage.py --horizon target/ci/horizon
